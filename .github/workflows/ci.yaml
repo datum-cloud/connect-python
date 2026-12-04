@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # renovate: datasource=github-releases depName=go-task/task
-  TASK_VERSION: '3.53.1'
+  TASK_VERSION: '3.55.0'
   # renovate: datasource=github-releases depName=astral-sh/uv
   UV_VERSION: '0.13.12'
   CARGO_TERM_COLOR: always

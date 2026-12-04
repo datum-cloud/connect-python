@@ -1,0 +1,420 @@
+# Copyright 2026 Datum Cloud, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests against connect-rust's test provider.
+
+The C library proves the contract with connect-rust's conformance suite.
+These tests prove the Python binding carries that behavior through: states,
+networks, errors, credentials and packets as Python sees them. Scenario IDs
+refer to the Datum Connect SDK contract.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+import datum_connect as dc
+
+from .conftest import Echoes, Provider, Recorder, udp6
+
+Rec = Callable[[dc.Client], Recorder]
+
+
+def connect(
+    provider: Provider, recorder: Rec, source: dc.CredentialSource | None = None, **kw: object
+) -> tuple[dc.Client, Recorder, dc.PacketDevice, Echoes]:
+    client = dc.Client(provider.config(**kw), source or dc.StaticSource(provider.token))
+    rec = recorder(client)
+    echoes = Echoes()
+    dev = dc.PacketDevice(echoes)
+    client.start(dev)
+    return client, rec, dev, echoes
+
+
+def test_masque02_core25_up_over_h3_and_forwarding(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, echoes = connect(provider, recorder)
+    with client, dev:
+        up, _ = rec.wait_state(dc.State.UP)
+        assert up.path == dc.Path(dc.Transport.H3, False)
+        # MASQUE-19: the network is built from the assignment and routes.
+        n = up.network
+        assert n is not None
+        assert n.prefix == ipaddress.IPv6Network("2001:db8:1::/96")
+        assert n.address == ipaddress.IPv6Address("2001:db8:1::1")
+        assert n.routes == (ipaddress.IPv6Network("2001:db8:ff::/48"),)
+        assert n.mtu == dc.INNER_MTU
+        assert client.state == dc.State.UP
+        assert client.network == n
+
+        dst = ipaddress.IPv6Address("2001:db8:ff::9").packed
+        pkt = udp6(n.address.packed, dst)
+        dev.send(pkt)
+        (echo,) = echoes.wait(1)
+        assert echo[8:24] == dst and echo[24:40] == n.address.packed
+
+        # The native callback wakes Echoes before the receive counters are updated.
+        deadline = time.monotonic() + 5
+        s = client.stats
+        while s.bytes_in < len(pkt) and time.monotonic() < deadline:
+            time.sleep(0.02)
+            s = client.stats
+        assert s.packets_out == 1 and s.bytes_out == len(pkt)
+        assert s.packets_in == 1 and s.bytes_in == len(pkt)
+        assert s.path == dc.Path(dc.Transport.H3, False)
+
+        # MASQUE-17 / MASQUE-22: wrong source or destination is dropped.
+        dev.send(udp6(ipaddress.IPv6Address("2001:db8:99::1").packed, dst))
+        dev.send(udp6(n.address.packed, ipaddress.IPv6Address("2001:db8:99::9").packed))
+        deadline = time.monotonic() + 5
+        while client.stats.dropped < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert client.stats.dropped == 2
+
+
+def test_network_apply_checks_the_interface_name(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    with client, dev:
+        up, _ = rec.wait_state(dc.State.UP)
+        n = up.network
+        assert n is not None
+        # A malformed name is refused before the system is touched, on every
+        # platform; a well-formed one needs privileges this test lacks.
+        with pytest.raises((dc.InvalidArgumentError, dc.UnsupportedError)):
+            n.apply("bad/name")
+
+
+def test_masque03_h2_only(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder, transport=dc.TransportMode.H2)
+    with client, dev:
+        up, _ = rec.wait_for(lambda e: e.state.forwarding)
+        assert up.path is not None and up.path.transport == dc.Transport.H2
+    assert provider.cmd(cmd="admitted")["admitted"] == ["h2"]
+
+
+def test_masque05_core26_fallback(provider: Provider, recorder: Rec) -> None:
+    provider.cmd(cmd="h3", mode=503)
+    client, rec, dev, _ = connect(provider, recorder, h3_retry=None)
+    with client, dev:
+        fb, _ = rec.wait_state(dc.State.FALLBACK)
+        assert fb.path == dc.Path(dc.Transport.H2, True)
+        assert fb.network is not None
+        assert client.state == dc.State.FALLBACK
+        assert client.stats.path == dc.Path(dc.Transport.H2, True)
+        assert not any(e.state == dc.State.UP for e in rec.events)
+
+
+def test_masque04_refusal_reports_provider_status(provider: Provider, recorder: Rec) -> None:
+    provider.cmd(cmd="refuse", status=500)
+    client, rec, dev, _ = connect(provider, recorder)
+    with client, dev:
+        down, _ = rec.wait_for(lambda e: e.state == dc.State.DOWN and e.error is not None)
+        assert isinstance(down.error, dc.ProviderStatusError)
+        assert down.error.http_status == 500
+        # CORE-03: a transient failure reconnects. HTTP/3 failed, so the
+        # client skips it for a while (MASQUE-06) and comes back on HTTP/2.
+        provider.cmd(cmd="refuse")
+        fb, _ = rec.wait_state(dc.State.FALLBACK)
+        assert fb.path == dc.Path(dc.Transport.H2, True)
+
+
+def test_core11_core13_revoked(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    with client, dev:
+        _, seen = rec.wait_state(dc.State.UP)
+        provider.cmd(cmd="rotate_token", token="someone-else")
+        provider.cmd(cmd="end_session")
+        ev, _ = rec.wait_state(dc.State.REVOKED, seen)
+        assert isinstance(ev.error, dc.RevokedError)
+        with pytest.raises(dc.RevokedError) as info:
+            client.wait(10)
+        assert info.value.terminal
+        # The terminal state stays after the run ends.
+        assert client.state == dc.State.REVOKED
+        assert client.network is None
+
+
+def test_cred02_core08_file_source_rotation(
+    provider: Provider, recorder: Rec, tmp_path: Path
+) -> None:
+    token = tmp_path / "token"
+    token.write_text(provider.token)
+    client, rec, dev, _ = connect(provider, recorder, dc.FileSource(token))
+    with client, dev:
+        _, seen = rec.wait_state(dc.State.UP)
+        provider.cmd(cmd="rotate_token", token="rotated")
+        token.write_text("rotated\n")
+        provider.cmd(cmd="end_session")
+        rec.wait_state(dc.State.UP, seen)
+        assert client.stats.reconnects == 1
+
+
+def test_cred04_env_source(
+    provider: Provider, recorder: Rec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATUM_CONNECT_TEST_TOKEN", provider.token)
+    client, rec, dev, _ = connect(provider, recorder, dc.EnvSource("DATUM_CONNECT_TEST_TOKEN"))
+    with client, dev:
+        rec.wait_state(dc.State.UP)
+
+
+def test_cred04_cred05_grant_env_source(
+    provider: Provider, recorder: Rec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    grant = json.dumps({"credential": provider.token, "vpc": provider.vpc})
+    monkeypatch.setenv("DATUM_CONNECT_TEST_GRANT", grant)
+    client, rec, dev, _ = connect(
+        provider, recorder, dc.GrantSource.env("DATUM_CONNECT_TEST_GRANT")
+    )
+    with client, dev:
+        rec.wait_state(dc.State.UP)
+
+
+def test_cred04_callback_answers_later_from_another_thread(
+    provider: Provider, recorder: Rec
+) -> None:
+    calls: list[float] = []
+
+    def fetch() -> dc.Credential:
+        calls.append(time.monotonic())
+        time.sleep(0.05)  # it may block: it runs on its own thread
+        return dc.Credential(provider.token)
+
+    client, rec, dev, _ = connect(provider, recorder, dc.CallbackSource(fetch))
+    with client, dev:
+        rec.wait_state(dc.State.UP)
+        assert len(calls) == 1
+
+
+def test_cred04_async_callback_on_a_given_loop(provider: Provider, recorder: Rec) -> None:
+    loop = asyncio.new_event_loop()
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+    on_loop: list[bool] = []
+
+    async def fetch() -> str:
+        on_loop.append(asyncio.get_running_loop() is loop)
+        await asyncio.sleep(0.01)
+        return provider.token
+
+    try:
+        client, rec, dev, _ = connect(provider, recorder, dc.CallbackSource(fetch, loop=loop))
+        with client, dev:
+            rec.wait_state(dc.State.UP)
+        assert on_loop == [True]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        t.join(5)
+        loop.close()
+
+
+def test_core14_core15_failing_callback_is_retried(
+    provider: Provider, recorder: Rec, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret = "synthetic-credential-in-exception"
+    answers = iter((RuntimeError(secret), asyncio.CancelledError(), "\ud800", None, provider.token))
+
+    async def fetch() -> str | None:
+        a = next(answers)
+        if isinstance(a, BaseException):
+            raise a
+        return a
+
+    caplog.set_level(dc.TRACE, logger="datum_connect")
+    dc.set_logger(level=dc.TRACE)
+    try:
+        client, rec, dev, _ = connect(provider, recorder, dc.CallbackSource(fetch))
+        with client, dev:
+            rec.wait_state(dc.State.UP)
+            failures = [e.error for e in rec.events if e.state == dc.State.DOWN and e.error]
+    finally:
+        dc.disable_logging()
+    assert len(failures) == 4
+    assert all(isinstance(error, dc.TransientError) for error in failures)
+    assert all("credential source failed" in str(error) for error in failures)
+    assert all(secret not in str(error) for error in failures)
+    assert any("credential source failed" in record.getMessage() for record in caplog.records)
+    assert secret not in caplog.text
+
+
+def test_callback_worker_start_failure_is_retried(
+    provider: Provider, recorder: Rec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = threading.Thread.start
+    failed = False
+
+    def fail_once(thread: threading.Thread) -> None:
+        nonlocal failed
+        if thread.name == "datum-connect-credential" and not failed:
+            failed = True
+            raise RuntimeError("could not start worker")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_once)
+    client, rec, dev, _ = connect(provider, recorder, dc.CallbackSource(lambda: provider.token))
+    with client, dev:
+        rec.wait_state(dc.State.UP)
+        assert failed
+        assert any(isinstance(e.error, dc.TransientError) for e in rec.events)
+
+
+def test_core18_dev03_stop_while_up(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    with client, dev:
+        rec.wait_state(dc.State.UP)
+        client.stop()
+        client.wait(10)  # no error
+        assert client.state == dc.State.DOWN
+        assert client.network is None
+        # The device stays open, and the client can run again on it.
+        assert not dev.closed
+        _, seen = rec.wait_state(dc.State.DOWN)
+        client.start(dev)
+        rec.wait_state(dc.State.UP, seen)
+
+
+def test_already_running(provider: Provider, recorder: Rec) -> None:
+    client, _rec, dev, _ = connect(provider, recorder)
+    with client, dev, pytest.raises(dc.AlreadyRunningError):
+        client.start(dev)
+
+
+def test_core19_network_change_reconnects(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    with client, dev:
+        _, seen = rec.wait_state(dc.State.UP)
+        client.network_changed()
+        down, seen = rec.wait_state(dc.State.DOWN, seen)
+        assert isinstance(down.error, dc.NetworkChangedError)
+        rec.wait_state(dc.State.UP, seen)
+
+
+def test_masque20_masque21_network_updates(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    with client, dev:
+        _, seen = rec.wait_state(dc.State.UP)
+        provider.cmd(cmd="advertise", routes=["2001:db8:40::/48", "2001:db8:41::/48"])
+        up, seen = rec.wait_state(dc.State.UP, seen)
+        assert up.network is not None
+        assert up.network.routes == (
+            ipaddress.IPv6Network("2001:db8:40::/48"),
+            ipaddress.IPv6Network("2001:db8:41::/48"),
+        )
+        provider.cmd(cmd="assign", prefix="2001:db8:2::/96")
+        up, _ = rec.wait_state(dc.State.UP, seen)
+        assert up.network is not None
+        assert up.network.address == ipaddress.IPv6Address("2001:db8:2::1")
+        assert client.network == up.network
+        assert client.stats.reconnects == 0  # no reconnect for either
+
+
+def test_pull_events_end_with_the_run(provider: Provider) -> None:
+    client = dc.Client(provider.config(), dc.StaticSource(provider.token))
+    with client, dc.PacketDevice(lambda p: None) as dev:
+        client.start(dev)
+        states = []
+        for e in client.events():
+            states.append(e.state)
+            if e.state == dc.State.UP:
+                client.stop()
+        assert states[:2] == [dc.State.CONNECTING, dc.State.UP]
+        assert states[-1] == dc.State.DOWN
+
+
+def test_pull_events_wait_for_the_first_start(provider: Provider) -> None:
+    client = dc.Client(provider.config(), dc.StaticSource(provider.token))
+    with client, dc.PacketDevice(lambda p: None) as dev:
+        # The reader starts first; another thread starts the client later.
+        starter = threading.Timer(0.5, client.start, args=(dev,))
+        starter.start()
+        states = []
+        for e in client.events():
+            states.append(e.state)
+            if e.state == dc.State.UP:
+                client.stop()
+        starter.join()
+        assert states[:2] == [dc.State.CONNECTING, dc.State.UP]
+        assert states[-1] == dc.State.DOWN
+
+
+def test_run_async_cancellation_stops_the_client(provider: Provider) -> None:
+    async def main() -> None:
+        client = dc.Client(provider.config(), dc.StaticSource(provider.token))
+        with client, dc.PacketDevice(lambda p: None) as dev:
+            task = asyncio.create_task(client.run_async(dev))
+            async for e in client.aevents():
+                if e.state == dc.State.UP:
+                    break
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert client.state == dc.State.DOWN
+
+    asyncio.run(main())
+
+
+def test_logs_never_carry_credentials(provider: Provider, recorder: Rec) -> None:
+    records: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("datum_connect.test")
+    logger.addHandler(Keep())
+    logger.setLevel(dc.TRACE)
+    dc.set_logger(logger, dc.TRACE)
+    try:
+        client, rec, dev, _ = connect(provider, recorder)
+        with client, dev:
+            _, seen = rec.wait_state(dc.State.UP)
+            provider.cmd(cmd="rotate_token", token="rotated-secret")
+            provider.cmd(cmd="end_session")
+            rec.wait_state(dc.State.REVOKED, seen)
+    finally:
+        dc.disable_logging()
+    assert len(records) >= 10
+    assert all(r.name.startswith("datum_connect.test.lib.") for r in records)
+    for r in records:
+        text = r.getMessage()
+        assert provider.token not in text and "Bearer " not in text
+
+
+def test_close_while_other_threads_use_the_client(provider: Provider, recorder: Rec) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    rec.wait_state(dc.State.UP)
+    outcomes: list[str] = []
+
+    def waiter() -> None:
+        try:
+            client.wait()
+            outcomes.append("returned")
+        except dc.NotRunningError:
+            outcomes.append("closed")
+
+    def reader() -> None:
+        try:
+            while True:
+                _ = client.stats, client.state, client.network
+        except dc.NotRunningError:
+            outcomes.append("closed")
+
+    threads = [threading.Thread(target=f) for f in (waiter, reader, reader)]
+    for t in threads:
+        t.start()
+    time.sleep(0.3)
+    client.close()
+    for t in threads:
+        t.join(10)
+    assert len(outcomes) == 3
+    dev.close()
+    with pytest.raises(dc.NotRunningError):
+        dev.send(b"\x60")

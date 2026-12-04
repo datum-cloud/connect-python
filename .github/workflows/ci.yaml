@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # renovate: datasource=github-releases depName=go-task/task
+  TASK_VERSION: '3.53.1'
+  # renovate: datasource=github-releases depName=astral-sh/uv
+  UV_VERSION: '0.13.12'
+  CARGO_TERM_COLOR: always
+  # The connect-rust commit whose C library and test provider the tests run
+  # against. Move it when the binding follows a change to the C API.
+  CONNECT_RUST_REF: b0d2fe58f4cedaf0c9d9c2e8df37da9d6439d937
+
+jobs:
+  ci:
+    name: Lint and test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux, Python 3.10
+            os: ubuntu-latest
+            python: '3.10'
+          - name: Linux, Python 3.11
+            os: ubuntu-latest
+            python: '3.11'
+          - name: Linux, Python 3.12
+            os: ubuntu-latest
+            python: '3.12'
+          - name: Linux, Python 3.13
+            os: ubuntu-latest
+            python: '3.13'
+          - name: Linux, Python 3.14
+            os: ubuntu-latest
+            python: '3.14'
+          - name: macOS, Python 3.14
+            os: macos-latest
+            python: '3.14'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      DATUM_CONNECT_REQUIRE_TESTPROVIDER: '1'
+      DATUM_CONNECT_REQUIRE_TUN: ${{ startsWith(matrix.os, 'ubuntu-') && '1' || '0' }}
+    steps:
+      # Side by side, as the Taskfile expects: connect-rust next to this
+      # checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: connect-python
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: datum-cloud/connect-rust
+          ref: ${{ env.CONNECT_RUST_REF }}
+          path: connect-rust
+          persist-credentials: false
+
+      - name: Install connect-rust's pinned Rust toolchain
+        working-directory: connect-rust
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: connect-rust
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+          working-directory: connect-python
+          cache-dependency-glob: uv.lock
+
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The tunnel tests run in a user and network namespace. Ubuntu
+      # restricts unprivileged user namespaces through AppArmor.
+      - name: Set up Linux TUN tests
+        if: runner.os == 'Linux'
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ ! -c /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod -m 666 /dev/net/tun c 10 200
+          fi
+
+      - name: Run checks
+        working-directory: connect-python
+        shell: bash
+        run: task ci -- -e "py${UV_PYTHON//./}"
+
+  wheel:
+    name: Build and validate distributions
+    # Build against glibc 2.39 and verify the platform tag with auditwheel.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: connect-python
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: datum-cloud/connect-rust
+          ref: ${{ env.CONNECT_RUST_REF }}
+          path: connect-rust
+          persist-credentials: false
+
+      - name: Install connect-rust's pinned Rust toolchain
+        working-directory: connect-rust
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: connect-rust
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: '3.14'
+          working-directory: connect-python
+          cache-dependency-glob: uv.lock
+
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read connect-rust's notice tool version
+        id: notice-tool
+        working-directory: connect-rust
+        run: echo "list=$(task tools:list SET=notice)" >> "$GITHUB_OUTPUT"
+
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ steps.notice-tool.outputs.list }}
+
+      - name: Verify native license notices
+        working-directory: connect-rust
+        run: task notice:check
+
+      - name: Build and check distributions
+        working-directory: connect-python
+        run: |
+          task wheel
+          uv sync --locked --extra dev --group dist
+          . .venv/bin/activate
+          python -m build --outdir dist/source
+          auditwheel repair --plat manylinux_2_39_x86_64 --wheel-dir dist/preview dist/native/*.whl
+          python -m twine check --strict dist/source/*.tar.gz dist/source/*.whl dist/preview/*.whl
+          auditwheel show dist/preview/*.whl
+
+      - name: Install and smoke test wheels
+        working-directory: connect-python
+        shell: bash
+        run: |
+          uv venv "$RUNNER_TEMP/source-wheel"
+          uv venv "$RUNNER_TEMP/native-wheel"
+          uv pip install --python "$RUNNER_TEMP/source-wheel/bin/python" --no-index dist/source/*.whl
+          uv pip install --python "$RUNNER_TEMP/native-wheel/bin/python" --no-index dist/preview/*.whl
+          notice="$PWD/../connect-rust/NOTICE"
+          cd "$RUNNER_TEMP"
+          env -u DATUM_CONNECT_LIBRARY "$RUNNER_TEMP/source-wheel/bin/python" -c 'import datum_connect'
+          env -u DATUM_CONNECT_LIBRARY "$RUNNER_TEMP/native-wheel/bin/python" - "$notice" <<'PY'
+          import sys
+          from importlib.metadata import files, metadata
+          from pathlib import Path
+
+          import datum_connect as dc
+
+          meta = metadata("datum-connect")
+          assert meta["License-Expression"] == "Apache-2.0"
+          assert "LICENSE" in meta.get_all("License-File", [])
+          paths = {str(entry): entry.locate() for entry in files("datum-connect")}
+          assert paths["datum_connect/py.typed"].is_file()
+          assert paths["datum_connect/_lib/libdatum_connect.so"].stat().st_size > 0
+          assert paths["datum_connect/_lib/NOTICE"].read_bytes() == Path(sys.argv[1]).read_bytes()
+          assert not any(".libs/" in path for path in paths), "unexpected vendored system library"
+          assert dc.sdk_version() and dc.contract_version()
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: |
+            connect-python/dist/source/*.tar.gz
+            connect-python/dist/source/*.whl
+            connect-python/dist/preview/*.whl
+          if-no-files-found: error
+          retention-days: 14

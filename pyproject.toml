@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.27", "packaging>=24.2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "datum-connect"
+version = "0.1.0"
+description = "The Datum Connect SDK for Python: private access to a Datum Galactic VPC over MASQUE"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Datum Cloud, Inc." }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Networking",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "build>=1.2"]
+
+[project.urls]
+Repository = "https://github.com/datum-cloud/connect-python"
+
+[dependency-groups]
+dev = ["tox>=4.24", "tox-uv-bare>=1.28.1"]
+dist = [
+    "auditwheel; sys_platform == 'linux'",
+    "patchelf; sys_platform == 'linux'",
+    "twine",
+]
+
+[tool.uv]
+required-version = ">=0.13.12"
+
+[tool.tox]
+requires = ["tox>=4.24", "tox-uv-bare>=1.28.1"]
+env_list = ["py310", "py311", "py312", "py313", "py314"]
+
+[tool.tox.env_run_base]
+runner = "uv-venv-lock-runner"
+extras = ["dev"]
+no_default_groups = true
+pass_env = ["DATUM_CONNECT_LIBRARY", "DATUM_CONNECT_TESTPROVIDER", "DATUM_CONNECT_REQUIRE_TUN"]
+set_env = { DATUM_CONNECT_REQUIRE_TESTPROVIDER = "1" }
+commands = [["python", "-m", "pytest", { replace = "posargs", extend = true }]]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/datum_connect"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+# Finalizers keep an explicit try/except/pass.
+ignore = ["SIM105"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src"]

@@ -1,0 +1,113 @@
+# Secrets and local configuration. Never commit credentials.
+.env
+.env.*
+!.env.example
+grant*.json
+*.grant.json
+*.crt
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+credentials/
+secrets/
+
+# Native libraries are built from connect-rust and bundled only in wheels.
+/src/datum_connect/_lib/
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Byte-compiled and extension build files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging and distribution
+/build/
+/dist/
+/wheels/
+*.egg-info/
+*.egg
+.eggs/
+*.whl
+*.tar.gz
+pip-wheel-metadata/
+MANIFEST
+.installed.cfg
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.pdm-python
+.pdm-build/
+__pypackages__/
+
+# Test and coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+junit*.xml
+.benchmarks/
+
+# Type checkers and linters
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+cython_debug/
+
+# Profiling
+*.prof
+*.lprof
+*.pstats
+
+# Notebooks and interactive sessions
+.ipynb_checkpoints/
+.ipython/
+
+# Tooling caches
+/.task/
+/.cache/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.code-workspace
+.spyderproject
+.spyproject
+.ropeproject
+*.swp
+*.swo
+*~
+\#*\#
+.\#*
+
+# Operating systems
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Agent and scratch files
+.claude/settings.local.json
+.claude/worktrees/
+/tmp/
+*.log

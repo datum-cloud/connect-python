@@ -1,0 +1,122 @@
+version: '3'
+
+# The Python SDK is a binding to libdatum_connect, built from connect-rust.
+# The tests also run connect-rust's test provider. Point CONNECT_RUST at a
+# checkout of it (default: next to this one), or set DATUM_CONNECT_LIBRARY
+# and DATUM_CONNECT_TESTPROVIDER to prebuilt files.
+
+vars:
+  CONNECT_RUST: '{{.CONNECT_RUST | default (print .ROOT_DIR "/../connect-rust")}}'
+  RUST_TARGET_DIR: '{{.CARGO_TARGET_DIR | default (print .CONNECT_RUST "/target")}}'
+  RUST_DEBUG: '{{.RUST_TARGET_DIR}}/debug'
+  SHARED_LIB: '{{if eq OS "darwin"}}libdatum_connect.dylib{{else if eq OS "windows"}}datum_connect.dll{{else}}libdatum_connect.so{{end}}'
+  PY: '{{.ROOT_DIR}}/.venv/bin/python'
+  LIBRARY: '{{.DATUM_CONNECT_LIBRARY | default (print .RUST_DEBUG "/" .SHARED_LIB)}}'
+  TESTPROVIDER: '{{.DATUM_CONNECT_TESTPROVIDER | default (print .RUST_DEBUG "/testprovider")}}'
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - task --list
+
+  venv:
+    desc: Sync .venv with the package and locked dev tools using uv
+    cmds:
+      - uv sync --locked --extra dev
+
+  lib:
+    desc: Build libdatum_connect and the test provider in connect-rust
+    dir: '{{.CONNECT_RUST}}'
+    preconditions:
+      - sh: test -f '{{.CONNECT_RUST}}/Cargo.toml'
+        msg: 'No connect-rust at {{.CONNECT_RUST}}: set CONNECT_RUST'
+    cmds:
+      - cargo build --locked -p datum-connect-ffi -p datum-connect-conformance
+
+  lib:ensure:
+    internal: true
+    status:
+      - '{{if and .DATUM_CONNECT_LIBRARY (or (not .NEEDS_PROVIDER) .DATUM_CONNECT_TESTPROVIDER)}}true{{else}}false{{end}}'
+    cmds:
+      - task: lib
+
+  fmt:
+    desc: Format code
+    deps: [venv]
+    cmds:
+      - '{{.PY}} -m ruff format .'
+      - '{{.PY}} -m ruff check --fix .'
+
+  lint:
+    desc: Run ruff and mypy
+    deps: [venv]
+    cmds:
+      - '{{.PY}} -m ruff format --check .'
+      - '{{.PY}} -m ruff check .'
+      - '{{.PY}} -m mypy'
+
+  test:
+    desc: Run tests on the current Python against the C library and test provider
+    deps: &test-deps
+      - venv
+      - task: lib:ensure
+        vars: { NEEDS_PROVIDER: 'true' }
+    env: &test-env
+      DATUM_CONNECT_LIBRARY: '{{.LIBRARY}}'
+      DATUM_CONNECT_TESTPROVIDER: '{{.TESTPROVIDER}}'
+      DATUM_CONNECT_REQUIRE_TESTPROVIDER: '1'
+    cmds:
+      - '{{.PY}} -m pytest {{.CLI_ARGS}}'
+
+  test:matrix:
+    desc: Run the supported Python test matrix with tox
+    deps: *test-deps
+    env: *test-env
+    cmds:
+      - '{{.PY}} -m tox {{.CLI_ARGS}}'
+
+  wheel:
+    desc: Build a wheel from the Rust checkout's C library and NOTICE
+    deps: [venv]
+    dir: '{{.CONNECT_RUST}}'
+    preconditions:
+      - sh: test -s NOTICE
+        msg: 'The connect-rust checkout must include a non-empty NOTICE'
+    env:
+      RUST_TARGET_DIR: '{{.RUST_TARGET_DIR}}'
+      PYTHON_SDK_DIR: '{{.ROOT_DIR}}'
+      PYTHON_SDK_NATIVE_LIBRARY: '{{.SHARED_LIB}}'
+    cmds:
+      - cargo build --locked --release --target host-tuple --target-dir "$RUST_TARGET_DIR" -p datum-connect-ffi
+      - |
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        native_dir=$(cd "$RUST_TARGET_DIR/$host/release" && pwd)
+        DATUM_CONNECT_WHEEL_LIBRARY="$native_dir/$PYTHON_SDK_NATIVE_LIBRARY" \
+        DATUM_CONNECT_WHEEL_NOTICE="$PWD/NOTICE" \
+          '{{.PY}}' -m build --wheel --outdir "$PYTHON_SDK_DIR/dist/native" "$PYTHON_SDK_DIR"
+
+  example:probe:
+    desc: Run the probe example (settings from MASQUE_* or .env)
+    deps: [venv, lib:ensure]
+    dotenv: ['.env']
+    env: &lib-env
+      DATUM_CONNECT_LIBRARY: '{{.LIBRARY}}'
+    cmds:
+      - '{{.PY}} examples/probe.py {{.CLI_ARGS}}'
+
+  example:tunnel:
+    desc: Run the tunnel example as root (settings from MASQUE_* or .env; command after --)
+    deps: [venv, lib:ensure]
+    dotenv: ['.env']
+    env: *lib-env
+    interactive: true
+    cmds:
+      # Built as you; only the example runs as root, with your environment.
+      - sudo -E '{{.PY}}' examples/tunnel.py {{if .CLI_ARGS}}-- {{.CLI_ARGS}}{{end}}
+
+  ci:
+    desc: Run local CI checks
+    cmds:
+      - task: lint
+      - task: test:matrix

@@ -1,0 +1,214 @@
+# Copyright 2026 Datum Cloud, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests that need the C library but no provider.
+
+Scenario IDs refer to the Datum Connect SDK contract.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import datum_connect as dc
+from datum_connect import _ffi
+
+
+def test_versions() -> None:
+    assert dc.contract_version() == "0.1"
+    assert dc.sdk_version()
+    assert _ffi.lib().datum_connect_abi_version() == _ffi.ABI_VERSION
+
+
+@pytest.mark.parametrize(
+    "abi, message",
+    [
+        (None, "is missing the required symbol datum_connect_abi_version"),
+        (_ffi.ABI_VERSION + 1, f"has C ABI version {_ffi.ABI_VERSION + 1}"),
+        (_ffi.ABI_VERSION, "is missing the required symbol datum_connect_init"),
+    ],
+)
+def test_library_load_reports_incompatible_abi_and_missing_symbols(
+    abi: int | None, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = SimpleNamespace()
+    if abi is not None:
+        lib.datum_connect_abi_version = lambda: abi
+    monkeypatch.setattr(_ffi, "_candidates", lambda: ["chosen-library"])
+    monkeypatch.setattr(_ffi.C, "CDLL", lambda _path: lib)
+    with pytest.raises(dc.LibraryNotFoundError, match=f"chosen-library {message}"):
+        _ffi._load()
+
+
+@pytest.mark.parametrize("threads", [-1, 257, 2**32])
+def test_init_rejects_out_of_range_worker_threads(threads: int) -> None:
+    with pytest.raises(dc.InvalidArgumentError, match="worker_threads"):
+        dc.init(worker_threads=threads)
+
+
+def test_state_names_are_the_contracts() -> None:
+    assert [s.value for s in dc.State] == [
+        "down",
+        "connecting",
+        "up",
+        "fallback",
+        "revoked",
+        "replaced",
+        "incompatible",
+    ]
+    assert {s for s in dc.State if s.terminal} == {
+        dc.State.REVOKED,
+        dc.State.REPLACED,
+        dc.State.INCOMPATIBLE,
+    }
+
+
+@pytest.mark.parametrize(
+    "authority, vpc",
+    [("", "ns/vpc"), ("masque.example.net", ""), ("bad authority", "ns/vpc")],
+)
+def test_core01_masque01_invalid_config(authority: str, vpc: str) -> None:
+    with pytest.raises(dc.InvalidConfigError):
+        dc.Client(dc.Config(authority=authority, vpc=vpc), dc.StaticSource("t"))
+
+
+def test_core01_negative_durations() -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc", backoff=dc.Backoff(-1, 1))
+    with pytest.raises(dc.InvalidConfigError):
+        dc.Client(cfg, dc.StaticSource("t"))
+
+
+@pytest.mark.parametrize("timeout", [float("inf"), float("nan"), 2**64])
+def test_core01_dial_timeout_must_fit_native_duration(timeout: float) -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc", dial_timeout=timeout)
+    with pytest.raises(dc.InvalidConfigError, match="dial_timeout"):
+        dc.Client(cfg, dc.StaticSource("t"))
+
+
+def test_cred01_equality_and_redaction() -> None:
+    assert dc.Credential("a") == dc.Credential("a")
+    assert dc.Credential("a") != dc.Credential("b")
+    assert "s3cret-token" not in repr(dc.Credential("s3cret-token"))
+
+
+def test_cred03_empty_credential() -> None:
+    with pytest.raises(dc.InvalidConfigError):
+        dc.StaticSource("")
+    with pytest.raises(ValueError):
+        dc.Credential("")
+
+
+def test_cred05_cred06_grant_vpc(tmp_path: Path) -> None:
+    grant = tmp_path / "grant.json"
+    grant.write_text(json.dumps({"credential": "tok", "vpc": "ns/vpc", "extra": 1}))
+    assert dc.grant_vpc(grant) == "ns/vpc"
+    bare = tmp_path / "bare"
+    bare.write_text("just-a-token\n")
+    assert dc.grant_vpc(bare) is None
+    # Both are usable sources.
+    dc.GrantSource.file(grant).close()
+    dc.GrantSource.file(bare).close()
+
+
+def test_client_before_start() -> None:
+    with dc.Client(dc.Config(authority="a.example", vpc="ns/vpc"), dc.StaticSource("t")) as c:
+        assert c.state == dc.State.DOWN
+        assert c.network is None
+        s = c.stats
+        assert (s.packets_out, s.reconnects, s.dropped, s.path) == (0, 0, 0, None)
+        assert c.next_event(0) is None
+        # Before a start the library answers at once; the binding still
+        # waits out the timeout, so a start from another thread is seen.
+        t0 = time.monotonic()
+        assert c.next_event(0.3) is None
+        assert time.monotonic() - t0 >= 0.25
+        assert c.events_missed == 0
+        # CORE-21: a network change while not running does nothing.
+        c.network_changed()
+        assert c.state == dc.State.DOWN
+        with pytest.raises(dc.NotRunningError):
+            c.wait(0)
+
+
+def test_close_is_idempotent() -> None:
+    c = dc.Client(dc.Config(authority="a.example", vpc="ns/vpc"), dc.StaticSource("t"))
+    c.close()
+    c.close()
+    assert c.closed
+    with pytest.raises(dc.NotRunningError):
+        _ = c.state
+
+
+def test_packet_device() -> None:
+    with dc.PacketDevice(lambda p: None, queue=1) as d:
+        assert d.name is None
+        d.send(b"\x60" + bytes(39))
+        with pytest.raises(dc.QueueFullError):
+            d.send(b"\x60" + bytes(39))
+    assert d.closed
+
+
+def test_packet_device_queue_must_be_positive() -> None:
+    with pytest.raises(dc.InvalidArgumentError):
+        dc.PacketDevice(lambda p: None, queue=0)
+
+
+def test_device_arguments_must_fit_ffi_types() -> None:
+    with pytest.raises(dc.InvalidArgumentError, match="mtu"):
+        dc.Device.tun(mtu=2**16 + dc.INNER_MTU)
+    with pytest.raises(dc.InvalidArgumentError, match="fd"):
+        dc.Device.from_fd(2**100)
+    with pytest.raises(dc.InvalidArgumentError, match="queue"):
+        dc.PacketDevice(lambda p: None, queue=2**100 + 1)
+
+
+def test_tun_without_privileges_is_a_device_error() -> None:
+    try:
+        d = dc.Device.tun()
+    except (dc.DeviceError, dc.UnsupportedError):
+        return
+    d.close()  # pragma: no cover - running with privileges
+
+
+def test_network_parsing() -> None:
+    n = dc.Network(
+        prefix=ipaddress.IPv6Network("2001:db8:1::/96"),
+        address=ipaddress.IPv6Address("2001:db8:1::1"),
+        routes=(ipaddress.IPv6Network("2001:db8:ff::/48"),),
+        mtu=1280,
+    )
+    assert "2001:db8:1::1" in str(n)
+    with pytest.raises(ValueError):
+        n.apply("tun0")
+
+
+def test_sized_structs() -> None:
+    import ctypes
+
+    s = _ffi.new_stats()
+    assert s.size == ctypes.sizeof(_ffi.StatsStruct)
+
+
+def test_status_names_match_the_header() -> None:
+    for name in dir(_ffi):
+        if name.startswith("DATUM_CONNECT_") and name != "DATUM_CONNECT_ABI_VERSION":
+            assert _ffi.status_name(getattr(_ffi, name)) == name
+
+
+def test_error_kinds() -> None:
+    from datum_connect.errors import error_for
+
+    e = error_for(_ffi.DATUM_CONNECT_ERR_PROVIDER_STATUS, "nope", http_status=404)
+    assert isinstance(e, dc.ProviderStatusError) and e.http_status == 404
+    e = error_for(_ffi.DATUM_CONNECT_ERR_INCOMPATIBLE_CONTRACT, "old", supported_versions=("0.2",))
+    assert isinstance(e, dc.IncompatibleContractError)
+    assert e.supported_versions == ("0.2",) and e.terminal
+    assert error_for(_ffi.DATUM_CONNECT_ERR_REVOKED, "r").kind is dc.ErrorKind.REVOKED
+    assert isinstance(error_for(9999, "?"), dc.InternalError)
+    assert isinstance(error_for(_ffi.DATUM_CONNECT_ERR_IN_CALLBACK, "cb"), dc.InCallbackError)
+    assert isinstance(error_for(_ffi.DATUM_CONNECT_ERR_STOPPED, "s"), dc.NotRunningError)

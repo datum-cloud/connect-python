@@ -17,7 +17,7 @@ env:
   # renovate: datasource=github-releases depName=go-task/task
   TASK_VERSION: '3.55.0'
   # renovate: datasource=github-releases depName=astral-sh/uv
-  UV_VERSION: '0.13.12'
+  UV_VERSION: '0.13.13'
   CARGO_TERM_COLOR: always
   # The connect-rust commit whose C library and test provider the tests run
   # against. Move it when the binding follows a change to the C API.
@@ -149,7 +149,7 @@ jobs:
         working-directory: connect-rust
         run: echo "list=$(task tools:list SET=notice)" >> "$GITHUB_OUTPUT"
 
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: ${{ steps.notice-tool.outputs.list }}
 

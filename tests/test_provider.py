@@ -91,7 +91,7 @@ def test_network_apply_checks_the_interface_name(provider: Provider, recorder: R
 
 
 def test_masque03_h2_only(provider: Provider, recorder: Rec) -> None:
-    client, rec, dev, _ = connect(provider, recorder, transport=dc.TransportMode.H2)
+    client, rec, dev, _ = connect(provider, recorder, http=dc.HttpMode.H2)
     with client, dev:
         up, _ = rec.wait_for(lambda e: e.state.forwarding)
         assert up.path is not None and up.path.transport == dc.Transport.H2

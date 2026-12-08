@@ -66,12 +66,12 @@ from .model import (
     Backoff,
     Config,
     Event,
+    HttpMode,
     Network,
     Path,
     State,
     Stats,
     Transport,
-    TransportMode,
 )
 
 #: This package's version.
@@ -79,7 +79,7 @@ __version__ = "0.1.0"
 
 
 def contract_version() -> str:
-    """The contract version the SDK meets, such as ``"0.1"``. The client
+    """The contract version the SDK meets, such as ``"0.2"``. The client
     sends it with every request."""
     v = _ffi.lib().datum_connect_contract_version()
     return v.decode() if v else ""
@@ -131,6 +131,7 @@ __all__ = [
     "EventHandler",
     "FileSource",
     "GrantSource",
+    "HttpMode",
     "InCallbackError",
     "IncompatibleContractError",
     "InternalError",
@@ -152,7 +153,6 @@ __all__ = [
     "Stats",
     "TransientError",
     "Transport",
-    "TransportMode",
     "UnsupportedError",
     "__version__",
     "contract_version",

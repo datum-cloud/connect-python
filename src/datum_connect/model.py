@@ -67,7 +67,7 @@ class Transport(str, enum.Enum):
         return self.value
 
 
-class TransportMode(str, enum.Enum):
+class HttpMode(str, enum.Enum):
     """Which HTTP versions the client may use."""
 
     #: HTTP/3, falling back to HTTP/2. The default.
@@ -78,7 +78,7 @@ class TransportMode(str, enum.Enum):
     H2 = "h2"
 
 
-_MODE_CODES = {TransportMode.AUTO: 0, TransportMode.H3: 1, TransportMode.H2: 2}
+_MODE_CODES = {HttpMode.AUTO: 0, HttpMode.H3: 1, HttpMode.H2: 2}
 
 
 def _transport_of(code: int) -> Transport | None:
@@ -111,9 +111,9 @@ class Config:
             authority's host.
         root_cas_pem: PEM certificates that verify the provider, instead of
             the system's trust store.
-        transport: Which HTTP versions to use.
+        http: Which HTTP versions to use.
         h3_retry: Seconds a tunnel on HTTP/2 waits before trying to move back
-            to HTTP/3. ``None`` never moves back.
+            to HTTP/3. ``None`` or ``0`` never moves back.
         dial_timeout: Seconds one connection attempt may take.
         backoff: The reconnect backoff.
     """
@@ -123,7 +123,7 @@ class Config:
     endpoint: str | None = None
     server_name: str | None = None
     root_cas_pem: str | bytes | None = None
-    transport: TransportMode = TransportMode.AUTO
+    http: HttpMode = HttpMode.AUTO
     h3_retry: float | None = 30.0
     dial_timeout: float = 15.0
     backoff: Backoff = field(default_factory=Backoff)
@@ -153,8 +153,8 @@ class Config:
                 _set_str(lib.datum_connect_config_set_server_name, cfg, self.server_name)
             if self.root_cas_pem:
                 _set_str(lib.datum_connect_config_set_root_ca_pem, cfg, self.root_cas_pem)
-            mode = TransportMode(self.transport)
-            check(lib.datum_connect_config_set_transport(cfg, _MODE_CODES[mode]))
+            mode = HttpMode(self.http)
+            check(lib.datum_connect_config_set_http(cfg, _MODE_CODES[mode]))
             check(
                 lib.datum_connect_config_set_h3_retry_ms(cfg, _ms(self.h3_retry or 0, "h3_retry"))
             )

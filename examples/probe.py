@@ -92,14 +92,14 @@ def main() -> int:
         print(f"probe: {e}", file=sys.stderr)
         return EXIT_CONFIG
 
-    if args.transport == dc.TransportMode.AUTO.value:
-        modes = [dc.TransportMode.H3, dc.TransportMode.H2]
+    if args.transport == dc.HttpMode.AUTO.value:
+        modes = [dc.HttpMode.H3, dc.HttpMode.H2]
     else:
-        modes = [dc.TransportMode(args.transport)]
+        modes = [dc.HttpMode(args.transport)]
 
     ok = True
     for mode in modes:
-        config = dataclasses.replace(s.config, transport=mode)
+        config = dataclasses.replace(s.config, http=mode)
         got = probe(config, s.credential, to, args)
         print(f"{mode.value}: {got}/{args.count} replies from {to}", flush=True)
         ok = ok and got > 0
@@ -138,11 +138,11 @@ def probe(
             ev = client.next_event(timeout=remaining) if remaining > 0 else None
             if ev is None or ev.state.terminal:
                 log.error(
-                    "%s: not up within %ss: %s", config.transport.value, args.connect_within, ev
+                    "%s: not up within %ss: %s", config.http.value, args.connect_within, ev
                 )
                 return 0
             if ev.error is not None:
-                log.info("%s: %s", config.transport.value, ev)
+                log.info("%s: %s", config.http.value, ev)
             if ev.state.forwarding:
                 break
         print(ev, flush=True)
@@ -155,7 +155,7 @@ def probe(
         # Give the last replies a moment.
         with replied:
             replied.wait_for(lambda: len(replies) == args.count, timeout=2)
-        log.info("%s: %s", config.transport.value, client.stats)
+        log.info("%s: %s", config.http.value, client.stats)
         return len(replies)
 
 

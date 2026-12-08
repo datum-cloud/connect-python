@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-The Datum Connect SDK for Python. It meets the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.1.
+The Datum Connect SDK for Python. It meets the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.2.
 
 The SDK connects an application or a device outside Datum's platform to a Galactic VPC (gVPC) through a MASQUE CONNECT-IP tunnel (RFC 9484), over HTTP/3 with fallback to HTTP/2. It keeps the tunnel up, reports its state, and hands the caller the network to apply.
 
@@ -19,7 +19,7 @@ Use Python 3.10 or later. Build `libdatum_connect` with [Rust](https://rustup.rs
 
 ```sh
 git clone https://github.com/datum-cloud/connect-rust.git
-git -C connect-rust checkout --detach b0d2fe58f4cedaf0c9d9c2e8df37da9d6439d937
+git -C connect-rust checkout --detach c82d9a2c928c787da8d9f8e1ed23f23f3646a54d
 (cd connect-rust && cargo build --locked -p datum-connect-ffi)
 
 cd connect-python
@@ -31,7 +31,7 @@ export DATUM_CONNECT_LIBRARY="$PWD/../connect-rust/target/debug/libdatum_connect
 
 On macOS, use `libdatum_connect.dylib` in the last command. Check the installation with `python -c 'import datum_connect as dc; print(dc.sdk_version(), dc.contract_version())'`. Python CI covers Linux and macOS.
 
-The package loads the C ABI version 1 library from these locations in order.
+The package loads the C ABI version 2 library from these locations in order.
 
 1. The path in `DATUM_CONNECT_LIBRARY`.
 2. `datum_connect/_lib/` in a bundled wheel.

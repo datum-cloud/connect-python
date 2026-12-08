@@ -20,7 +20,7 @@ from typing import Any
 
 #: The C ABI this package is written against: ``DATUM_CONNECT_ABI_VERSION``
 #: in ``datum_connect.h``.
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 # datum_connect_status values. They mirror the header; errors.py maps them
 # to classes.
@@ -134,7 +134,7 @@ _PROTOTYPES: dict[str, tuple[list[object], object]] = {
     "datum_connect_config_set_endpoint": ([handle, C.c_char_p, C.c_size_t], status),
     "datum_connect_config_set_server_name": ([handle, C.c_char_p, C.c_size_t], status),
     "datum_connect_config_set_root_ca_pem": ([handle, C.c_char_p, C.c_size_t], status),
-    "datum_connect_config_set_transport": ([handle, C.c_uint32], status),
+    "datum_connect_config_set_http": ([handle, C.c_uint32], status),
     "datum_connect_config_set_h3_retry_ms": ([handle, C.c_uint64], status),
     "datum_connect_config_set_dial_timeout_ms": ([handle, C.c_uint64], status),
     "datum_connect_config_set_backoff_ms": ([handle, C.c_uint64, C.c_uint64], status),

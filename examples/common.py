@@ -70,7 +70,7 @@ def add_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--transport",
         default=env("MASQUE_TRANSPORT", "auto"),
-        choices=[m.value for m in dc.TransportMode],
+        choices=[m.value for m in dc.HttpMode],
     )
     p.add_argument(
         "--h3-retry",
@@ -140,7 +140,7 @@ def settings(args: argparse.Namespace) -> Settings:
         endpoint=args.endpoint,
         server_name=args.server_name,
         root_cas_pem=pem,
-        transport=dc.TransportMode(args.transport),
+        http=dc.HttpMode(args.transport),
         h3_retry=_h3_retry(args.h3_retry),
     )
     return Settings(config, credential)

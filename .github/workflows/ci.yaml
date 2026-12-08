@@ -21,7 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   # The connect-rust commit whose C library and test provider the tests run
   # against. Move it when the binding follows a change to the C API.
-  CONNECT_RUST_REF: b0d2fe58f4cedaf0c9d9c2e8df37da9d6439d937
+  CONNECT_RUST_REF: c82d9a2c928c787da8d9f8e1ed23f23f3646a54d
 
 jobs:
   ci:

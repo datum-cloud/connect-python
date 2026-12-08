@@ -137,9 +137,7 @@ def probe(
             remaining = deadline - time.monotonic()
             ev = client.next_event(timeout=remaining) if remaining > 0 else None
             if ev is None or ev.state.terminal:
-                log.error(
-                    "%s: not up within %ss: %s", config.http.value, args.connect_within, ev
-                )
+                log.error("%s: not up within %ss: %s", config.http.value, args.connect_within, ev)
                 return 0
             if ev.error is not None:
                 log.info("%s: %s", config.http.value, ev)

@@ -20,7 +20,7 @@ from datum_connect import _ffi
 
 
 def test_versions() -> None:
-    assert dc.contract_version() == "0.1"
+    assert dc.contract_version() == "0.2"
     assert dc.sdk_version()
     assert _ffi.lib().datum_connect_abi_version() == _ffi.ABI_VERSION
 

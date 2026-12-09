@@ -92,6 +92,20 @@ def test_core01_dial_timeout_must_fit_native_duration(timeout: float) -> None:
         dc.Client(cfg, dc.StaticSource("t"))
 
 
+@pytest.mark.parametrize("mode", ["quic", "H3", "", None, 3])
+def test_core01_invalid_http_mode(mode: object) -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc", http=mode)  # type: ignore[arg-type]
+    with pytest.raises(dc.InvalidConfigError, match="http"):
+        dc.Client(cfg, dc.StaticSource("t"))
+
+
+@pytest.mark.parametrize("mode", [*dc.HttpMode, "auto", "h3", "h2"])
+def test_core01_supported_http_modes(mode: dc.HttpMode | str) -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc", http=mode)  # type: ignore[arg-type]
+    with dc.Client(cfg, dc.StaticSource("t")) as c:
+        assert c.state == dc.State.DOWN
+
+
 @pytest.mark.parametrize("pem", [b"", ""])
 def test_core01_empty_root_cas_are_invalid(pem: str | bytes) -> None:
     cfg = dc.Config(authority="a.example", vpc="ns/vpc", root_cas_pem=pem)

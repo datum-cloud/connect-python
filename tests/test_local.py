@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import ipaddress
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -275,6 +276,39 @@ def test_refused_free_keeps_the_handle_open() -> None:
     assert h.closed
     assert freed == [42, 42]
     assert not h.close()
+
+
+def test_concurrent_closes_wait_for_the_free() -> None:
+    freeing = threading.Event()
+    release = threading.Event()
+    freed: list[int] = []
+
+    def free(ptr: int) -> int:
+        freeing.set()
+        assert release.wait(10)
+        freed.append(ptr)
+        return _ffi.DATUM_CONNECT_OK
+
+    h = _ffi.Handle(42, free, "client")
+    returned: dict[str, tuple[bool, list[int]]] = {}
+
+    def closer(name: str) -> None:
+        ok = h.close()
+        returned[name] = (ok, list(freed))
+
+    first = threading.Thread(target=closer, args=("first",))
+    first.start()
+    assert freeing.wait(10)
+    second = threading.Thread(target=closer, args=("second",))
+    second.start()
+    second.join(0.3)
+    assert second.is_alive(), "a second close returned while the first was freeing"
+    with pytest.raises(dc.NotRunningError), h.use():
+        pass
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert returned == {"first": (True, [42]), "second": (False, [42])}
 
 
 def test_packet_device() -> None:

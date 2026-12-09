@@ -512,3 +512,63 @@ def test_close_refused_by_the_library_keeps_the_client(
     monkeypatch.setattr("datum_connect.client._forbid_in_callback", lambda _what: None)
     raised = close_from_a_log_callback(provider, recorder, "close_native")
     assert isinstance(raised[0], dc.InCallbackError)
+
+
+def test_concurrent_closes_wait_for_teardown(
+    provider: Provider, recorder: Rec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, rec, dev, _ = connect(provider, recorder)
+    rec.wait_state(dc.State.UP)
+
+    # An event callback that stays in flight until released. The library's
+    # free waits for it, so teardown can't finish before then.
+    armed = threading.Event()
+    in_callback = threading.Event()
+    release = threading.Event()
+
+    def hold(_e: dc.Event) -> None:
+        if armed.is_set() and not in_callback.is_set():
+            in_callback.set()
+            release.wait(20)
+
+    client.subscribe(hold)
+    armed.set()
+    client.network_changed()
+    assert in_callback.wait(20), "no event was delivered"
+
+    frees: list[int] = []
+    freed = threading.Event()
+    native_free = client._h._free
+
+    def free(ptr: int) -> object:
+        frees.append(ptr)
+        s = native_free(ptr)
+        freed.set()
+        return s
+
+    monkeypatch.setattr(client._h, "_free", free)
+    returned: dict[str, bool] = {}
+
+    def closer(name: str) -> None:
+        client.close()
+        returned[name] = freed.is_set()
+
+    try:
+        first = threading.Thread(target=closer, args=("first",))
+        first.start()
+        deadline = time.monotonic() + 10
+        while not frees and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert frees, "the first close never reached the native free"
+        second = threading.Thread(target=closer, args=("second",))
+        second.start()
+        second.join(0.3)
+        assert first.is_alive() and second.is_alive(), "a close returned before teardown finished"
+    finally:
+        release.set()
+    first.join(20)
+    second.join(20)
+    assert returned == {"first": True, "second": True}
+    assert len(frees) == 1
+    assert client.closed
+    dev.close()

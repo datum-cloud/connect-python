@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 
 from . import _ffi
@@ -76,8 +77,13 @@ class Client:
         self._device: Device | None = None
         self._lock = threading.Lock()
         self._subscribers: list[EventHandler] = []
+        # The last terminal event seen, by the callback or by a queue reader.
         self._terminal: Event | None = None
-        self._terminal_seen = threading.Event()
+        # Events taken from the library's queue for wait(), still owed to
+        # next_event() and events(), and how many reads are in the library.
+        self._queued: deque[Event] = deque()
+        self._reads = threading.Condition()
+        self._readers = 0
         # Whether start() has ever succeeded. Before it has, event readers
         # wait for the first run instead of ending.
         self._started = False
@@ -100,7 +106,6 @@ class Client:
                 check(_ffi.lib().datum_connect_client_start(p, d))
             self._device = device
             self._terminal = None
-            self._terminal_seen.clear()
             self._started = True
 
     def stop(self) -> None:
@@ -147,14 +152,28 @@ class Client:
         if result.value == _ffi.DATUM_CONNECT_OK:
             return True, None
         message = _ffi.last_error_message()
+        error = error_for(result.value, message)
+        if not error.terminal:
+            return True, error
         # The event that reported the terminal state carries the details the
         # status doesn't, such as the provider's contract versions. The
-        # library emits it before the run ends, but on another thread.
-        self._terminal_seen.wait(1.0)
+        # callback may not have delivered it yet, but the library queues it
+        # before the run ends, so it is in the event queue or a reader has it.
+        self._drain_events()
         t = self._terminal
         if t is not None and t.error is not None and t.error.status == result.value:
             return True, t.error
-        return True, error_for(result.value, message)
+        return True, error
+
+    def _drain_events(self) -> None:
+        """Moves the events queued in the library to ``_queued``, noting a
+        terminal one. Call it only once the run has ended."""
+        with self._reads:
+            # A reader may hold the run's last event. Its read ends at once
+            # now the run has ended, and lasts one slice at most.
+            self._reads.wait_for(lambda: self._readers == 0, timeout=_SLICE_MS / 1000)
+            while isinstance(e := self._take_event(0), Event):
+                self._queued.append(e)
 
     def run(self, device: Device) -> None:
         """Starts the client on ``device`` and waits for the run to end.
@@ -264,6 +283,19 @@ class Client:
     def _next_event_ms(self, timeout_ms: int) -> object:
         """The next event, ``None`` after ``timeout_ms`` without one, or
         ``_STOPPED`` when the queue is empty and no run is in progress."""
+        with self._reads:
+            if self._queued:
+                return self._queued.popleft()
+            self._readers += 1
+        try:
+            return self._take_event(timeout_ms)
+        finally:
+            with self._reads:
+                self._readers -= 1
+                self._reads.notify_all()
+
+    def _take_event(self, timeout_ms: int) -> object:
+        """:meth:`_next_event_ms` from the library's queue alone."""
         lib = _ffi.lib()
         h = _ffi.handle()
         with self._h.use() as p:
@@ -274,9 +306,12 @@ class Client:
             return _STOPPED
         check(s)
         try:
-            return Event._read(h.value)  # type: ignore[arg-type]
+            e = Event._read(h.value)  # type: ignore[arg-type]
         finally:
             lib.datum_connect_event_free(h)
+        if e.state.terminal:
+            self._terminal = e
+        return e
 
     def events(self) -> Iterator[Event]:
         """Iterates over the client's events until the run ends.
@@ -349,7 +384,6 @@ class Client:
             e = Event._read(event)  # type: ignore[arg-type]
             if e.state.terminal:
                 self._terminal = e
-                self._terminal_seen.set()
             with self._lock:
                 handlers = list(self._subscribers)
             for h in handlers:

@@ -630,3 +630,65 @@ def test_a_callback_replaced_from_inside_a_log_callback_is_kept(stop: bool) -> N
     finally:
         logger.removeHandler(handler)
         dc.disable_logging()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_overlapping_registrations_keep_every_callback_they_touch(
+    stop: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A log handler on another thread replaces or stops the logger while a
+    registration is inside the library. Neither call can tell which
+    callback the library ends up with, so every callback is kept."""
+    logger = _quiet_logger(f"overlap_{stop}")
+    logger.setLevel(logging.INFO)
+    other = _quiet_logger(f"overlap_other_{stop}")
+
+    def act() -> None:
+        if stop:
+            dc.disable_logging()
+        else:
+            dc.set_logger(other)
+
+    handler = _Then(act)
+    logger.addHandler(handler)
+    real = _ffi.lib()
+    offered: list[weakref.ref[object]] = []
+
+    class Overlapping:
+        """Delivers a record on another thread during the first call."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(real, name)
+
+        def datum_connect_set_log_callback(self, level: int, fn: object, ud: object) -> int:
+            offered.append(weakref.ref(fn))
+            if len(offered) == 1:
+                t = threading.Thread(target=_deliver)
+                t.start()
+                t.join(10)
+                assert not t.is_alive()
+            return _ffi.DATUM_CONNECT_OK
+
+    try:
+        dc.set_logger(logger)
+        installed = dc_log._current
+        retired = len(dc_log._retired)
+        monkeypatch.setattr(_ffi, "lib", Overlapping)
+        dc.set_logger(logger)
+        gc.collect()
+        assert handler.calls == 1
+        assert offered[0]() is dc_log._current
+        assert dc_log._unsure
+        kept = [installed, offered[0]()] + ([] if stop else [offered[1]()])
+        assert len(dc_log._retired) == retired + len(kept)
+        assert all(any(r is f for r in dc_log._retired) for f in kept)
+        # A later call that overlaps nothing frees nothing that was kept,
+        # and knows which callback the library holds again.
+        dc.set_logger(logger)
+        assert not dc_log._unsure
+        assert len(dc_log._retired) == retired + len(kept)
+    finally:
+        monkeypatch.undo()
+        logger.removeHandler(handler)
+        dc.disable_logging()
+    assert dc_log._current is None

@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 import datum_connect as dc
 from common import EXIT_CONFIG, UsageError, add_flags, init_logging, settings
@@ -41,7 +42,8 @@ EXIT_REVOKED = 3  # the credential stays refused
 EXIT_REPLACED = 4  # another session took over the connector
 EXIT_INCOMPATIBLE = 5  # the provider refused the contract version
 
-# How long a command has to exit after SIGTERM before it is killed.
+# How long a command and the processes it started have to exit after
+# SIGTERM before they are killed.
 STOP_GRACE = 5.0
 
 
@@ -141,14 +143,18 @@ def run(client: dc.Client, tun: dc.Device, command: list[str], grace: float = ST
 
 class Command:
     """Runs a command with the example's stdio, and stops the client when
-    it exits, so the example exits with its status."""
+    it exits, so the example exits with its status.
+
+    The command runs in a session of its own, so stop() can signal it and
+    every process it started together. Ctrl-C at the terminal goes to the
+    example, which stops the client, and run() then stops the command."""
 
     def __init__(self, argv: list[str], client: dc.Client) -> None:
         self.status: int | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._argv0 = argv[0]
         try:
-            self._proc = subprocess.Popen(argv)
+            self._proc = subprocess.Popen(argv, start_new_session=True)
         except OSError as e:
             print(f"tunnel: {argv[0]}: {e.strerror}", file=sys.stderr)
             self.status = 127
@@ -165,22 +171,48 @@ class Command:
         client.stop()
 
     def stop(self, grace: float = STOP_GRACE) -> bool:
-        """Ends the command if it is still running, and waits for it to be
-        reaped: SIGTERM first, then SIGKILL when it outlives ``grace``
-        seconds. Returns whether it had finished on its own."""
+        """Ends the command and every process it started, and waits for the
+        command to be reaped: SIGTERM to the whole process group first, then
+        SIGKILL when any of it outlives ``grace`` seconds. Processes the
+        command left running after it exited are ended too. Returns whether
+        the command had finished on its own."""
         if self._proc is None:
             return True  # it never started; status is 127
         finished = self._proc.poll() is not None
-        if not finished:
-            self._proc.terminate()
-            self._thread.join(grace)
-            if self._thread.is_alive():
-                log.warning("%s ignored SIGTERM for %.1fs; killing it", self._argv0, grace)
-                self._proc.kill()
+        if self._signal_group(signal.SIGTERM):
+            deadline = time.monotonic() + grace
+            while self._group_running() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if self._group_running():
+                log.warning(
+                    "%s or a process it started outlived SIGTERM by %.1fs; killing them",
+                    self._argv0,
+                    grace,
+                )
+                self._signal_group(signal.SIGKILL)
         # The waiter reaps the command and sets its status; SIGKILL can't
         # be ignored, so this returns.
         self._thread.join()
         return finished
+
+    def _signal_group(self, sig: int) -> bool:
+        """Sends sig to the command's process group, whose ID is the
+        command's PID. Returns False when the group has no process left."""
+        assert self._proc is not None
+        try:
+            os.killpg(self._proc.pid, sig)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # macOS refuses a group whose processes have all exited and
+            # wait to be reaped.
+            return False
+        return True
+
+    def _group_running(self) -> bool:
+        # The waiter thread runs until the command is reaped; a process the
+        # command started keeps the group alive after that.
+        return self._thread.is_alive() or self._signal_group(0)
 
 
 if __name__ == "__main__":

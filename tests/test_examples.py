@@ -10,12 +10,15 @@ The tests give it both without root in a user and network namespace
 
 from __future__ import annotations
 
+import importlib
+import ipaddress
 import json
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -26,6 +29,8 @@ EXAMPLES = ROOT / "examples"
 # Inside the provider's routes, so the client forwards it; the provider
 # echoes every packet back with the addresses swapped.
 TARGET = "2001:db8:ff::9"
+# The address the provider assigns the client.
+ASSIGNED = "2001:db8:1::1"
 
 
 def run_example(name: str, *args: str, env: dict[str, str] | None = None, timeout: float = 120):
@@ -60,7 +65,58 @@ def clean_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("MASQUE_")}
 
 
-def test_probe_pings_through_both_transports(provider: Provider, tmp_path: Path) -> None:
+def load_probe(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """The probe example as a module. It loads no native library."""
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    return importlib.import_module("probe")
+
+
+def echo_packets(probe: ModuleType, ident: int, seq: int) -> tuple[bytes, bytes]:
+    """The request the probe sends the target, as the provider reflects it
+    back with the addresses swapped, and the target's Echo Reply to it."""
+    target = ipaddress.IPv6Address(TARGET).packed
+    assigned = ipaddress.IPv6Address(ASSIGNED).packed
+    reflected = probe.echo_request(target, assigned, ident, seq)
+    body = bytearray(reflected[40:])
+    body[0] = probe.ECHO_REPLY
+    body[2:4] = b"\0\0"
+    body[2:4] = probe.checksum(target, assigned, bytes(body)).to_bytes(2, "big")
+    return reflected, reflected[:40] + bytes(body)
+
+
+def test_probe_counts_only_echo_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = load_probe(monkeypatch)
+    target = ipaddress.IPv6Address(TARGET).packed
+    reflected, reply = echo_packets(probe, 0x1234, 1)
+    assert reflected[40] == probe.ECHO_REQUEST and reply[40] == probe.ECHO_REPLY
+
+    replies = probe.Replies(target, 0x1234, 3)
+    replies(reflected)
+    assert len(replies) == 0
+    replies(reply)
+    assert len(replies) == 1
+    # A duplicate reply to the same request counts once.
+    replies(reply)
+    assert len(replies) == 1
+
+
+def test_probe_rejects_other_icmpv6(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = load_probe(monkeypatch)
+    target = ipaddress.IPv6Address(TARGET).packed
+    _, reply = echo_packets(probe, 0x1234, 1)
+    assert probe.echo_reply_seq(reply, target, 0x1234) == 1
+    assert probe.echo_reply_seq(reply, target, 0x1235) is None
+    assert probe.echo_reply_seq(reply, ipaddress.IPv6Address(ASSIGNED).packed, 0x1234) is None
+    assert probe.echo_reply_seq(reply[:47], target, 0x1234) is None
+    nonzero_code = bytearray(reply)
+    nonzero_code[41] = 1
+    assert probe.echo_reply_seq(bytes(nonzero_code), target, 0x1234) is None
+
+
+def test_probe_ignores_reflected_requests(provider: Provider, tmp_path: Path) -> None:
+    # The test provider reflects each request with the addresses swapped and
+    # never answers with an Echo Reply, so the probe reaches the provider on
+    # both transports and counts no replies.
     r = run_example(
         "probe.py",
         "--to",
@@ -71,17 +127,22 @@ def test_probe_pings_through_both_transports(provider: Provider, tmp_path: Path)
         "0.05",
         env=provider_env(provider, tmp_path),
     )
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert f"h3: 3/3 replies from {TARGET}" in r.stdout
-    assert f"h2: 3/3 replies from {TARGET}" in r.stdout
-    assert "2001:db8:1::1 in 2001:db8:1::/96" in r.stdout
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert f"h3: 0/3 replies from {TARGET}" in r.stdout
+    assert f"h2: 0/3 replies from {TARGET}" in r.stdout
+    assert f"{ASSIGNED} in 2001:db8:1::/96" in r.stdout
+    assert "not up within" not in r.stderr
+    assert provider.cmd(cmd="admitted")["admitted"] == ["h3", "h2"]
+    assert provider.cmd(cmd="received")["received"] == 6
 
 
 def test_probe_one_transport(provider: Provider, tmp_path: Path) -> None:
     env = provider_env(provider, tmp_path)
     r = run_example("probe.py", "--to", TARGET, "--count", "1", "--transport", "h2", env=env)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "h2: 1/1" in r.stdout and "h3:" not in r.stdout
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "h2: 0/1" in r.stdout and "h3:" not in r.stdout
+    assert provider.cmd(cmd="admitted")["admitted"] == ["h2"]
+    assert provider.cmd(cmd="received")["received"] == 1
 
 
 def test_probe_connection_deadline_survives_retries(provider: Provider, tmp_path: Path) -> None:
@@ -117,7 +178,11 @@ def test_probe_credential_from_the_environment(provider: Provider, tmp_path: Pat
     grant = Path(env.pop("MASQUE_CREDENTIAL_FILE")).read_text()
     env["MASQUE_CREDENTIAL"] = grant
     r = run_example("probe.py", "--to", TARGET, "--count", "1", "--transport", "h3", env=env)
-    assert r.returncode == 0, r.stdout + r.stderr
+    # The provider admitted the credential; it reflects the request, which
+    # is not a reply.
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "h3: 0/1" in r.stdout
+    assert provider.cmd(cmd="admitted")["admitted"] == ["h3"]
 
 
 @pytest.mark.parametrize("example", ["probe.py", "tunnel.py"])

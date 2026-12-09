@@ -14,7 +14,7 @@ import logging
 import threading
 
 from . import _ffi
-from .errors import check
+from .errors import error_for
 
 #: Below DEBUG, for the library's trace records.
 TRACE = 5
@@ -24,11 +24,21 @@ logging.addLevelName(TRACE, "TRACE")
 _TO_PY = {1: logging.ERROR, 2: logging.WARNING, 3: logging.INFO, 4: logging.DEBUG, 5: TRACE}
 
 _lock = threading.Lock()
-# Whether a callback is installed.
-_installed = False
-# Every callback ever installed. The library copies its sink before calling
-# it, so a replaced callback may still run: none is ever freed.
-_keep: list[object] = []
+# The callback the library holds, or None. Holding it keeps its ctypes
+# thunk alive while the library may call it.
+_current: object | None = None
+# Callbacks the library may still call although they are no longer
+# current. Replacing or stopping a callback waits for its calls in progress
+# to return, except from inside a log callback: there the library returns
+# at once and gives no point after which the old callback is done, so it
+# stays here for the life of the process. A failed call that may have left
+# the library holding the new callback adds it here too.
+_retired: list[object] = []
+# How many log callbacks are running on this thread.
+_delivering = threading.local()
+# A failed call with one of these statuses left the library's callback as
+# it was.
+_UNCHANGED = (_ffi.DATUM_CONNECT_ERR_INVALID_ARGUMENT, _ffi.DATUM_CONNECT_ERR_UNSUPPORTED)
 
 
 def _dc_level(level: int) -> int:
@@ -55,8 +65,12 @@ def set_logger(logger: logging.Logger | None = None, level: int = logging.INFO) 
 
     Raises :class:`~datum_connect.UnsupportedError` when another logger in
     the same copy of the library got there first.
+
+    A replaced callback is freed once the library stops calling it. When a
+    handler replaces or stops the logger while it handles a library record,
+    the library may still be running the old callback on other threads, so
+    the binding keeps it for the life of the process.
     """
-    global _installed
     base = (logger or logging.getLogger("datum_connect")).getChild("lib")
 
     def forward(
@@ -71,6 +85,7 @@ def set_logger(logger: logging.Logger | None = None, level: int = logging.INFO) 
         # that runs it: keep that callback's guard when this one returns.
         outer = getattr(_ffi.in_callback, "active", False)
         _ffi.in_callback.active = True
+        _delivering.depth = getattr(_delivering, "depth", 0) + 1
         try:
             name = C.string_at(target, tlen).decode("utf-8", "replace").replace("::", ".")
             text = C.string_at(message, mlen).decode("utf-8", "replace")
@@ -78,23 +93,45 @@ def set_logger(logger: logging.Logger | None = None, level: int = logging.INFO) 
         except Exception:  # pragma: no cover - nothing may unwind into C
             pass
         finally:
+            _delivering.depth -= 1
             _ffi.in_callback.active = outer
 
-    fn = _ffi.LOG_FN(forward)
-    with _lock:
-        _keep.append(fn)
-        check(_ffi.lib().datum_connect_set_log_callback(_dc_level(level), fn, None))
-        _installed = True
+    _install(_dc_level(level), _ffi.LOG_FN(forward))
 
 
 def disable_logging() -> None:
     """Stops sending the library's records to Python."""
-    global _installed
     with _lock:
-        if not _installed:
+        if _current is None:
             return
-        check(_ffi.lib().datum_connect_set_log_callback(0, _ffi.LOG_FN(), None))
-        _installed = False
+    _install(0, None)
+
+
+def _install(level: int, fn: object | None) -> None:
+    """Makes ``fn`` the library's log callback, or stops logging when it is
+    None, and keeps every callback the library may still call."""
+    global _current
+    # Only on a thread running a log callback does the library return
+    # without waiting for the old callback's calls in progress.
+    inside = getattr(_delivering, "depth", 0) > 0
+    lib = _ffi.lib()
+    with _lock:
+        try:
+            s = lib.datum_connect_set_log_callback(
+                level, fn if fn is not None else _ffi.LOG_FN(), None
+            )
+        except BaseException:
+            # The library may have taken it before the exception.
+            if fn is not None:
+                _retired.append(fn)
+            raise
+        if s != _ffi.DATUM_CONNECT_OK:
+            if fn is not None and s not in _UNCHANGED:
+                _retired.append(fn)
+            raise error_for(s, _ffi.last_error_message())
+        old, _current = _current, fn
+        if old is not None and inside:
+            _retired.append(old)
 
 
 # No library thread may log into a finalized interpreter.

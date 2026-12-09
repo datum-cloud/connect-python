@@ -7,11 +7,15 @@ Scenario IDs refer to the Datum Connect SDK contract.
 
 from __future__ import annotations
 
+import ctypes as C
 import gc
 import ipaddress
 import json
+import logging
 import threading
 import time
+import weakref
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +24,7 @@ import pytest
 
 import datum_connect as dc
 from datum_connect import _ffi
+from datum_connect import log as dc_log
 
 
 def test_versions() -> None:
@@ -491,3 +496,137 @@ def test_error_kinds() -> None:
     assert isinstance(error_for(9999, "?"), dc.InternalError)
     assert isinstance(error_for(_ffi.DATUM_CONNECT_ERR_IN_CALLBACK, "cb"), dc.InCallbackError)
     assert isinstance(error_for(_ffi.DATUM_CONNECT_ERR_STOPPED, "s"), dc.NotRunningError)
+
+
+def _quiet_logger(name: str) -> logging.Logger:
+    logger = logging.getLogger(f"datum_connect.test.{name}")
+    logger.propagate = False
+    return logger
+
+
+def _deliver(level: int = 3) -> None:
+    """Calls the current log callback on this thread, as the library would
+    from inside one of its calls."""
+    fn = dc_log._current
+    assert fn is not None
+    target, message = C.create_string_buffer(b"t"), C.create_string_buffer(b"m")
+    fn(None, level, target, 1, message, 1)
+
+
+def test_replacing_the_logger_frees_the_callback_it_replaces() -> None:
+    retired = len(dc_log._retired)
+    logger = _quiet_logger("replace")
+    refs = []
+    try:
+        for _ in range(20):
+            dc.set_logger(logger)
+            refs.append(weakref.ref(dc_log._current))
+        gc.collect()
+        # The library waited for each replaced callback, so only the
+        # current one is kept.
+        assert all(r() is None for r in refs[:-1])
+        assert refs[-1]() is dc_log._current
+        assert len(dc_log._retired) == retired
+    finally:
+        dc.disable_logging()
+
+
+def test_a_failed_registration_keeps_only_the_installed_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retired = len(dc_log._retired)
+    logger = _quiet_logger("failed")
+    real = _ffi.lib()
+    status = _ffi.DATUM_CONNECT_ERR_UNSUPPORTED
+    offered: list[weakref.ref[object]] = []
+
+    class Refusing:
+        def __getattr__(self, name: str) -> object:
+            return getattr(real, name)
+
+        def datum_connect_set_log_callback(self, level: int, fn: object, ud: object) -> int:
+            offered.append(weakref.ref(fn))
+            return status
+
+    dc.set_logger(logger)
+    installed = dc_log._current
+    try:
+        monkeypatch.setattr(_ffi, "lib", Refusing)
+        # The library refused before touching its callback: the offered
+        # one is freed and the installed one stays.
+        with pytest.raises(dc.UnsupportedError):
+            dc.set_logger(logger)
+        gc.collect()
+        assert offered[0]() is None
+        assert dc_log._current is installed
+        assert len(dc_log._retired) == retired
+        # A failure that may have left the library holding the offered
+        # callback keeps it.
+        status = _ffi.DATUM_CONNECT_ERR_PANIC
+        with pytest.raises(dc.InternalError):
+            dc.set_logger(logger)
+        gc.collect()
+        assert offered[1]() is not None
+        assert dc_log._retired[-1] is offered[1]()
+        assert dc_log._current is installed
+    finally:
+        monkeypatch.undo()
+        dc.disable_logging()
+    assert dc_log._current is None
+
+
+def test_disabling_logging_frees_the_callback() -> None:
+    retired = len(dc_log._retired)
+    dc.set_logger(_quiet_logger("disable"))
+    ref = weakref.ref(dc_log._current)
+    dc.disable_logging()
+    gc.collect()
+    assert dc_log._current is None
+    assert ref() is None
+    assert len(dc_log._retired) == retired
+    dc.disable_logging()
+
+
+class _Then(logging.Handler):
+    def __init__(self, action: Callable[[], None]) -> None:
+        super().__init__()
+        self.action = action
+        self.calls = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            self.action()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_a_callback_replaced_from_inside_a_log_callback_is_kept(stop: bool) -> None:
+    retired = len(dc_log._retired)
+    logger = _quiet_logger(f"inside_{stop}")
+    logger.setLevel(logging.INFO)
+    other = _quiet_logger(f"inside_other_{stop}")
+
+    def act() -> None:
+        if stop:
+            dc.disable_logging()
+        else:
+            dc.set_logger(other)
+
+    handler = _Then(act)
+    logger.addHandler(handler)
+    try:
+        dc.set_logger(logger)
+        running = dc_log._current
+        # The library doesn't wait for a callback replaced from inside a
+        # log callback, so it may still be running elsewhere: it is kept.
+        _deliver()
+        assert handler.calls == 1
+        assert len(dc_log._retired) == retired + 1
+        assert dc_log._retired[-1] is running
+        assert (dc_log._current is None) == stop
+        # The delivery's guards were restored on return.
+        assert getattr(dc_log._delivering, "depth", 0) == 0
+        assert not getattr(_ffi.in_callback, "active", False)
+    finally:
+        logger.removeHandler(handler)
+        dc.disable_logging()

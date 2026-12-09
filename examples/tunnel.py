@@ -41,6 +41,9 @@ EXIT_REVOKED = 3  # the credential stays refused
 EXIT_REPLACED = 4  # another session took over the connector
 EXIT_INCOMPATIBLE = 5  # the provider refused the contract version
 
+# How long a command has to exit after SIGTERM before it is killed.
+STOP_GRACE = 5.0
+
 
 def main() -> int:
     p = argparse.ArgumentParser(
@@ -76,7 +79,7 @@ def main() -> int:
         return run(client, tun, command)
 
 
-def run(client: dc.Client, tun: dc.Device, command: list[str]) -> int:
+def run(client: dc.Client, tun: dc.Device, command: list[str], grace: float = STOP_GRACE) -> int:
     name = tun.name or ""
     exit_code = 0
     child: Command | None = None
@@ -114,8 +117,9 @@ def run(client: dc.Client, tun: dc.Device, command: list[str]) -> int:
             child = Command(command, client)
 
     # The command's status is the exit code when it ended the run. When a
-    # signal or the tunnel ended it instead, the command is stopped.
-    if child is not None and child.stop() and exit_code == 0:
+    # signal or the tunnel ended it instead, the command is stopped, and the
+    # tunnel's own status stands.
+    if child is not None and child.stop(grace) and exit_code == 0:
         exit_code = child.status if child.status is not None else EXIT_SETUP
 
     try:
@@ -142,6 +146,7 @@ class Command:
     def __init__(self, argv: list[str], client: dc.Client) -> None:
         self.status: int | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+        self._argv0 = argv[0]
         try:
             self._proc = subprocess.Popen(argv)
         except OSError as e:
@@ -159,14 +164,21 @@ class Command:
         self.status = 128 - rc if rc < 0 else rc
         client.stop()
 
-    def stop(self) -> bool:
-        """Ends the command if it is still running, and waits for it.
-        Returns whether it had finished on its own."""
+    def stop(self, grace: float = STOP_GRACE) -> bool:
+        """Ends the command if it is still running, and waits for it to be
+        reaped: SIGTERM first, then SIGKILL when it outlives ``grace``
+        seconds. Returns whether it had finished on its own."""
         if self._proc is None:
             return True  # it never started; status is 127
         finished = self._proc.poll() is not None
         if not finished:
             self._proc.terminate()
+            self._thread.join(grace)
+            if self._thread.is_alive():
+                log.warning("%s ignored SIGTERM for %.1fs; killing it", self._argv0, grace)
+                self._proc.kill()
+        # The waiter reaps the command and sets its status; SIGKILL can't
+        # be ignored, so this returns.
         self._thread.join()
         return finished
 

@@ -472,7 +472,7 @@ def close_from_a_log_callback(provider: Provider, recorder: Rec, name: str) -> l
     and closing it from this thread frees it. Returns what the refused
     close raised."""
     client, rec, dev, _ = connect(provider, recorder)
-    _, seen = rec.wait_state(dc.State.UP)
+    rec.wait_state(dc.State.UP)
     logger = logging.getLogger(f"datum_connect.test.{name}")
     logger.propagate = False
     logger.setLevel(dc.TRACE)

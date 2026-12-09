@@ -112,7 +112,8 @@ class Config:
         root_cas_pem: PEM certificates that verify the provider, instead of
             the system's trust store. ``None`` uses the system's trust store;
             an empty value is an error.
-        http: Which HTTP versions to use.
+        http: Which HTTP versions to use, as an :class:`HttpMode` or its
+            value. Any other value is an error.
         h3_retry: Seconds a tunnel on HTTP/2 waits before trying to move back
             to HTTP/3. ``None`` or ``0`` never moves back.
         dial_timeout: Seconds one connection attempt may take.
@@ -158,7 +159,13 @@ class Config:
                         "root_cas_pem is empty; omit it to use the system's trust store"
                     )
                 _set_str(lib.datum_connect_config_set_root_ca_pem, cfg, self.root_cas_pem)
-            mode = HttpMode(self.http)
+            try:
+                mode = HttpMode(self.http)
+            except ValueError:
+                modes = ", ".join(repr(m.value) for m in HttpMode)
+                raise InvalidConfigError(
+                    f"http must be an HttpMode or one of {modes}, not {self.http!r}"
+                ) from None
             check(lib.datum_connect_config_set_http(cfg, _MODE_CODES[mode]))
             check(
                 lib.datum_connect_config_set_h3_retry_ms(cfg, _ms(self.h3_retry or 0, "h3_retry"))

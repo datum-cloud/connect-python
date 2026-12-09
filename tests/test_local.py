@@ -7,11 +7,13 @@ Scenario IDs refer to the Datum Connect SDK contract.
 
 from __future__ import annotations
 
+import gc
 import ipaddress
 import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -202,6 +204,81 @@ def test_tun_without_privileges_is_a_device_error() -> None:
     except (dc.DeviceError, dc.UnsupportedError):
         return
     d.close()  # pragma: no cover - running with privileges
+
+
+def _spy_free(monkeypatch: pytest.MonkeyPatch, name: str) -> list[int]:
+    """Records each call to a native free function, then frees for real."""
+    lib = _ffi.lib()
+    real = getattr(lib, name)
+    calls: list[int] = []
+
+    def free(ptr: int) -> object:
+        calls.append(ptr)
+        return real(ptr)
+
+    monkeypatch.setattr(lib, name, free)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "cls, free",
+    [
+        (dc.Device, "datum_connect_device_free"),
+        (dc.CredentialSource, "datum_connect_credential_source_free"),
+        (dc.GrantSource, "datum_connect_credential_source_free"),
+    ],
+)
+def test_integer_handles_are_refused_before_native_cleanup(
+    cls: Any, free: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _spy_free(monkeypatch, free)
+    with pytest.raises(TypeError):
+        cls(0xDEAD0)
+    # The half-built object's finalizer must not free the integer either.
+    gc.collect()
+    assert calls == []
+
+
+def test_device_factories_own_their_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _spy_free(monkeypatch, "datum_connect_device_free")
+    d = dc.PacketDevice(lambda p: None)
+    with d._h.use() as ptr:
+        pass
+    d.close()
+    d.close()
+    assert calls == [ptr]
+
+    d = dc.PacketDevice(lambda p: None)
+    with d._h.use() as ptr:
+        pass
+    del d
+    gc.collect()
+    assert calls[1:] == [ptr]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: dc.StaticSource("t"),
+        lambda: dc.EnvSource("DATUM_CONNECT_TEST_TOKEN"),
+        lambda: dc.GrantSource.env("DATUM_CONNECT_TEST_GRANT"),
+        lambda: dc.CallbackSource(lambda: "t"),
+    ],
+)
+def test_credential_factories_own_their_handle(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _spy_free(monkeypatch, "datum_connect_credential_source_free")
+    src = make()
+    with src._h.use() as ptr:
+        pass
+    src.close()
+    src.close()
+    assert calls == [ptr]
+
+
+def test_grant_source_factories_return_grant_sources() -> None:
+    src = dc.GrantSource.env("DATUM_CONNECT_TEST_GRANT")
+    assert type(src) is dc.GrantSource
+    src.close()
 
 
 def test_network_parsing() -> None:

@@ -23,8 +23,22 @@ class Device:
     """A device. Create one with :meth:`tun`, :meth:`from_fd`, or
     :class:`PacketDevice`."""
 
-    def __init__(self, handle: int) -> None:
+    _h: _ffi.Handle
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        # Only the library's own handles may be freed, so a caller can't
+        # hand one in. Raise before any handle is adopted.
+        raise TypeError("create a Device with Device.tun, Device.from_fd or PacketDevice")
+
+    def _adopt(self, handle: int) -> None:
+        """Takes ownership of a handle the library just returned."""
         self._h = _ffi.Handle(handle, _ffi.lib().datum_connect_device_free, "device")
+
+    @staticmethod
+    def _from_handle(handle: int) -> Device:
+        d = Device.__new__(Device)
+        d._adopt(handle)
+        return d
 
     @classmethod
     def tun(cls, name: str | None = None, mtu: int = INNER_MTU) -> Device:
@@ -43,7 +57,7 @@ class Device:
         h = _ffi.handle()
         check(_ffi.lib().datum_connect_device_tun_create(b, len(b), mtu, C.byref(h)))
         assert h.value is not None
-        return cls(h.value)
+        return Device._from_handle(h.value)
 
     @classmethod
     def from_fd(cls, fd: int) -> Device:
@@ -61,7 +75,7 @@ class Device:
         h = _ffi.handle()
         check(_ffi.lib().datum_connect_device_from_fd(fd, C.byref(h)))
         assert h.value is not None
-        return cls(h.value)
+        return Device._from_handle(h.value)
 
     @property
     def name(self) -> str | None:
@@ -88,8 +102,12 @@ class Device:
         self.close()
 
     def __del__(self) -> None:
+        # A failed constructor leaves no handle to free.
+        h: _ffi.Handle | None = getattr(self, "_h", None)
+        if h is None:
+            return
         try:
-            self.close()
+            h.close()
         except Exception:  # pragma: no cover - interpreter shutdown
             pass
 
@@ -117,7 +135,7 @@ class PacketDevice(Device):
         h = _ffi.handle()
         check(_ffi.lib().datum_connect_device_packets_new(self._pfn, None, queue, C.byref(h)))
         assert h.value is not None
-        super().__init__(h.value)
+        self._adopt(h.value)
 
     def _deliver(self, _user_data: int | None, packet: C._Pointer[C.c_uint8], n: int) -> None:
         _ffi.in_callback.active = True

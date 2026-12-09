@@ -16,6 +16,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from os import PathLike, fspath
+from typing import TypeVar
 
 from . import _ffi
 from .errors import check
@@ -38,6 +39,9 @@ class Credential:
         return "Credential(token=<redacted>)"
 
 
+_S = TypeVar("_S", bound="CredentialSource")
+
+
 class CredentialSource:
     """Where a client gets its credential.
 
@@ -45,10 +49,27 @@ class CredentialSource:
     each keeps it alive while it needs it.
     """
 
-    def __init__(self, handle: int) -> None:
+    _h: _ffi.Handle
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        # Only the library's own handles may be freed, so a caller can't
+        # hand one in. Raise before any handle is adopted.
+        raise TypeError(
+            f"{type(self).__name__} can't be created directly: use StaticSource, "
+            "FileSource, EnvSource, GrantSource.file, GrantSource.env or CallbackSource"
+        )
+
+    def _adopt(self, handle: int) -> None:
+        """Takes ownership of a handle the library just returned."""
         self._h = _ffi.Handle(
             handle, _ffi.lib().datum_connect_credential_source_free, "credential source"
         )
+
+    @classmethod
+    def _from_handle(cls: type[_S], handle: int) -> _S:
+        src = cls.__new__(cls)
+        src._adopt(handle)
+        return src
 
     def close(self) -> None:
         """Releases this object's reference to the library's source.
@@ -58,8 +79,12 @@ class CredentialSource:
         self._h.close()
 
     def __del__(self) -> None:
+        # A failed constructor leaves no handle to free.
+        h: _ffi.Handle | None = getattr(self, "_h", None)
+        if h is None:
+            return
         try:
-            self.close()
+            h.close()
         except Exception:  # pragma: no cover - interpreter shutdown
             pass
 
@@ -78,7 +103,7 @@ class StaticSource(CredentialSource):
 
     def __init__(self, token: str | Credential) -> None:
         t = token.token if isinstance(token, Credential) else token
-        super().__init__(_new(_ffi.lib().datum_connect_credential_static, t))
+        self._adopt(_new(_ffi.lib().datum_connect_credential_static, t))
 
 
 class FileSource(CredentialSource):
@@ -86,14 +111,14 @@ class FileSource(CredentialSource):
     picked up."""
 
     def __init__(self, path: str | PathLike[str]) -> None:
-        super().__init__(_new(_ffi.lib().datum_connect_credential_file, fspath(path)))
+        self._adopt(_new(_ffi.lib().datum_connect_credential_file, fspath(path)))
 
 
 class EnvSource(CredentialSource):
     """Reads a bare token from an environment variable on every attempt."""
 
     def __init__(self, name: str) -> None:
-        super().__init__(_new(_ffi.lib().datum_connect_credential_env, name))
+        self._adopt(_new(_ffi.lib().datum_connect_credential_env, name))
 
 
 class GrantSource(CredentialSource):
@@ -107,12 +132,12 @@ class GrantSource(CredentialSource):
     @classmethod
     def file(cls, path: str | PathLike[str]) -> GrantSource:
         """A grant read from a file."""
-        return cls(_new(_ffi.lib().datum_connect_credential_grant_file, fspath(path)))
+        return cls._from_handle(_new(_ffi.lib().datum_connect_credential_grant_file, fspath(path)))
 
     @classmethod
     def env(cls, name: str) -> GrantSource:
         """A grant read from an environment variable."""
-        return cls(_new(_ffi.lib().datum_connect_credential_grant_env, name))
+        return cls._from_handle(_new(_ffi.lib().datum_connect_credential_grant_env, name))
 
 
 def grant_vpc(path: str | PathLike[str]) -> str | None:
@@ -156,7 +181,7 @@ class CallbackSource(CredentialSource):
         h = _ffi.handle()
         check(_ffi.lib().datum_connect_credential_callback(self._cfn, None, C.byref(h)))
         assert h.value is not None
-        super().__init__(h.value)
+        self._adopt(h.value)
 
     def _on_request(self, _user_data: int | None, request: int | None) -> None:
         # Never block the library's thread: answer from our own.

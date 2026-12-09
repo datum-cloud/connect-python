@@ -263,7 +263,7 @@ class Handle:
     Calls borrow the pointer with :meth:`use`. :meth:`close` marks the
     handle closed at once, so new calls fail, then waits for calls in
     flight to return before freeing it. Library calls that wait are made of
-    short slices, so that wait is short.
+    short slices, so that wait is short. Other closes wait for it too.
     """
 
     def __init__(self, ptr: int, free: Callable[[int], object], what: str) -> None:
@@ -271,6 +271,9 @@ class Handle:
         self._free = free
         self._what = what
         self._users = 0
+        # Whether a close is freeing the handle. New calls fail meanwhile,
+        # and other closes wait for it.
+        self._closing = False
         self._cond = threading.Condition()
 
     @contextlib.contextmanager
@@ -298,14 +301,20 @@ class Handle:
         already. ``before_wait`` runs on the pointer first, such as to stop a
         client so its waiters return.
 
+        A close while another is in progress waits for that one to finish,
+        so every caller returns only once the object is freed; the library
+        frees it once.
+
         If the free function returns a status other than
         ``DATUM_CONNECT_OK``, the library kept the object: the handle stays
         open, so a later close can free it, and the error is raised.
         """
         with self._cond:
+            self._cond.wait_for(lambda: not self._closing)
             ptr, self._ptr = self._ptr, None
-        if ptr is None:
-            return False
+            if ptr is None:
+                return False
+            self._closing = True
         try:
             if before_wait is not None:
                 before_wait(ptr)
@@ -313,19 +322,22 @@ class Handle:
                 self._cond.wait_for(lambda: self._users == 0)
             s = self._free(ptr)
         except BaseException:
-            self._reopen(ptr)
+            self._end_close(ptr)
             raise
         if isinstance(s, int) and s != DATUM_CONNECT_OK:
             message = last_error_message()
-            self._reopen(ptr)
+            self._end_close(ptr)
             from .errors import error_for
 
             raise error_for(s, message)
+        self._end_close(None)
         return True
 
-    def _reopen(self, ptr: int) -> None:
+    def _end_close(self, ptr: int | None) -> None:
+        """Ends a close: ``ptr`` puts back a pointer the library kept."""
         with self._cond:
             self._ptr = ptr
+            self._closing = False
             self._cond.notify_all()
 
 

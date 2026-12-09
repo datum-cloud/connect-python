@@ -335,6 +335,28 @@ IGNORE_SIGTERM = textwrap.dedent(
     time.sleep(60)
     """
 )
+# Ignores SIGTERM, then writes its PID to the file named by its argument.
+# The file appears whole, so it also says the process is ready.
+GRANDCHILD = textwrap.dedent(
+    """
+    import os, pathlib, signal, sys, time
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    tmp = pathlib.Path(sys.argv[1] + ".tmp")
+    tmp.write_text(str(os.getpid()))
+    tmp.rename(sys.argv[1])
+    time.sleep(60)
+    """
+)
+# Starts GRANDCHILD with the PID file named by its first argument, then
+# waits, or exits at once when the second argument is "exit".
+PARENT = textwrap.dedent(
+    """
+    import subprocess, sys, time
+    subprocess.Popen([sys.executable, "-c", sys.argv[3], sys.argv[1]])
+    if sys.argv[2] != "exit":
+        time.sleep(60)
+    """
+)
 GRACE = 0.2
 
 
@@ -386,6 +408,29 @@ def assert_reaped(pid: int) -> None:
     # A zombie would still be a child of this process.
     with pytest.raises(ChildProcessError):
         os.waitpid(pid, os.WNOHANG)
+
+
+def read_pid(path: Path) -> int:
+    wait_for(path)
+    return int(path.read_text())
+
+
+def assert_gone(pid: int) -> None:
+    """Waits for a process that isn't this one's child to end. Its new
+    parent reaps it, so a zombie counts as ended."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not state or state.startswith("Z"):
+            return
+        assert time.monotonic() < deadline, f"process {pid} is still running"
+        time.sleep(0.05)
 
 
 def test_command_that_exits_is_not_stopped(tunnel: ModuleType) -> None:
@@ -440,3 +485,34 @@ def test_run_keeps_the_tunnels_status_when_the_command_is_killed(
     [child] = children
     assert child.status == 128 + signal.SIGKILL
     assert_reaped(child._proc.pid)
+
+
+def test_command_and_the_processes_it_started_are_stopped(
+    tunnel: ModuleType, tmp_path: Path
+) -> None:
+    pidfile = tmp_path / "grandchild"
+    argv = [sys.executable, "-c", PARENT, str(pidfile), "wait", GRANDCHILD]
+    child = tunnel.Command(argv, FakeClient())
+    grandchild = read_pid(pidfile)
+    # The command leads a session of its own, and its child is in it.
+    pid = child._proc.pid
+    assert os.getsid(pid) == pid
+    assert os.getpgid(grandchild) == pid
+    assert pid != os.getpgrp()
+    assert child.stop(GRACE) is False
+    assert child.status == 128 + signal.SIGTERM
+    assert_reaped(pid)
+    assert_gone(grandchild)
+
+
+def test_processes_a_finished_command_left_are_stopped(tunnel: ModuleType, tmp_path: Path) -> None:
+    pidfile = tmp_path / "grandchild"
+    client = FakeClient()
+    argv = [sys.executable, "-c", PARENT, str(pidfile), "exit", GRANDCHILD]
+    child = tunnel.Command(argv, client)
+    grandchild = read_pid(pidfile)
+    assert client.stopped.wait(30)
+    assert child.stop(GRACE) is True
+    assert child.status == 0
+    assert_reaped(child._proc.pid)
+    assert_gone(grandchild)

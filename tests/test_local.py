@@ -166,6 +166,74 @@ def test_client_before_start() -> None:
             c.wait(0)
 
 
+class EndedRun:
+    """The library calls of a client whose run ended with ``status``, with
+    ``events`` still in its queue. The event callback never comes, as when
+    its delivery lags behind the end of the run. Other calls are real."""
+
+    def __init__(self, status: int, events: list[dc.Event]) -> None:
+        self.real = _ffi.lib()
+        self.status = status
+        self.events = events
+        self.taken: dc.Event | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+    def datum_connect_client_wait(self, _client: int, _timeout_ms: int, out: Any) -> int:
+        out._obj.value = self.status
+        return _ffi.DATUM_CONNECT_OK
+
+    def datum_connect_client_next_event(self, _client: int, _timeout_ms: int, out: Any) -> int:
+        if not self.events:
+            return _ffi.DATUM_CONNECT_ERR_STOPPED
+        self.taken = self.events.pop(0)
+        out._obj.value = 1
+        return _ffi.DATUM_CONNECT_OK
+
+    def datum_connect_event_free(self, _event: Any) -> None:
+        pass
+
+
+def ended_run(monkeypatch: pytest.MonkeyPatch, status: int, events: list[dc.Event]) -> None:
+    run = EndedRun(status, events)
+    monkeypatch.setattr(_ffi, "lib", lambda: run)
+    monkeypatch.setattr(dc.Event, "_read", classmethod(lambda _cls, _h: run.taken))
+
+
+def test_wait_keeps_terminal_details_when_the_callback_lags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datum_connect.errors import error_for
+
+    status = _ffi.DATUM_CONNECT_ERR_INCOMPATIBLE_CONTRACT
+    error = error_for(status, "too old", supported_versions=("0.3", "0.4"))
+    connecting = dc.Event(state=dc.State.CONNECTING)
+    final = dc.Event(state=dc.State.INCOMPATIBLE, error=error)
+    with dc.Client(dc.Config(authority="a.example", vpc="ns/vpc"), dc.StaticSource("t")) as c:
+        ended_run(monkeypatch, status, [connecting, final])
+        for _ in range(2):  # a second poll of the ended run, too
+            t0 = time.monotonic()
+            with pytest.raises(dc.IncompatibleContractError) as info:
+                c.wait(0)
+            assert time.monotonic() - t0 < 0.5
+            assert info.value.supported_versions == ("0.3", "0.4")
+        # The queue readers still get the events wait() took, in order.
+        assert c.next_event(0) is connecting
+        assert c.next_event(0) is final
+
+
+def test_wait_on_an_ended_run_does_not_wait_for_the_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with dc.Client(dc.Config(authority="a.example", vpc="ns/vpc"), dc.StaticSource("t")) as c:
+        ended_run(monkeypatch, _ffi.DATUM_CONNECT_ERR_REVOKED, [])
+        t0 = time.monotonic()
+        with pytest.raises(dc.RevokedError):
+            c.wait(0)
+        assert time.monotonic() - t0 < 0.5
+
+
 def test_close_is_idempotent() -> None:
     c = dc.Client(dc.Config(authority="a.example", vpc="ns/vpc"), dc.StaticSource("t"))
     c.close()

@@ -90,6 +90,35 @@ def test_core01_dial_timeout_must_fit_native_duration(timeout: float) -> None:
         dc.Client(cfg, dc.StaticSource("t"))
 
 
+@pytest.mark.parametrize("pem", [b"", ""])
+def test_core01_empty_root_cas_are_invalid(pem: str | bytes) -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc", root_cas_pem=pem)
+    with pytest.raises(dc.InvalidConfigError, match="root_cas_pem"):
+        dc.Client(cfg, dc.StaticSource("t"))
+
+
+def test_core01_empty_root_cas_file_is_invalid(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.pem"
+    empty.write_bytes(b"")
+    cfg = dc.Config.with_root_cas_file(empty, authority="a.example", vpc="ns/vpc")
+    with pytest.raises(dc.InvalidConfigError, match="root_cas_pem"):
+        dc.Client(cfg, dc.StaticSource("t"))
+
+
+@pytest.mark.parametrize("pem", [b"\n", "  \n"])
+def test_core01_root_cas_without_certificates_are_invalid(pem: str | bytes) -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc", root_cas_pem=pem)
+    with pytest.raises(dc.InvalidConfigError):
+        dc.Client(cfg, dc.StaticSource("t"))
+
+
+def test_core01_omitted_root_cas_are_accepted() -> None:
+    cfg = dc.Config(authority="a.example", vpc="ns/vpc")
+    assert cfg.root_cas_pem is None
+    with dc.Client(cfg, dc.StaticSource("t")) as c:
+        assert c.state == dc.State.DOWN
+
+
 def test_cred01_equality_and_redaction() -> None:
     assert dc.Credential("a") == dc.Credential("a")
     assert dc.Credential("a") != dc.Credential("b")

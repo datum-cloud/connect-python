@@ -418,3 +418,28 @@ def test_close_while_other_threads_use_the_client(provider: Provider, recorder: 
     dev.close()
     with pytest.raises(dc.NotRunningError):
         dev.send(b"\x60")
+
+
+@pytest.mark.parametrize("form", ["str", "bytes", "file"])
+def test_custom_root_cas_verify_the_provider(
+    provider: Provider, recorder: Rec, tmp_path: Path, form: str
+) -> None:
+    endpoint = f"127.0.0.1:{provider.port}"
+    backoff = dc.Backoff(0.05, 0.4)
+    if form == "file":
+        ca = tmp_path / "ca.pem"
+        ca.write_text(provider.ca_pem)
+        cfg = dc.Config.with_root_cas_file(
+            ca, provider.authority, provider.vpc, endpoint=endpoint, backoff=backoff
+        )
+    else:
+        pem: str | bytes = provider.ca_pem.encode() if form == "bytes" else provider.ca_pem
+        cfg = dc.Config(
+            provider.authority, provider.vpc, endpoint=endpoint, root_cas_pem=pem, backoff=backoff
+        )
+    client = dc.Client(cfg, dc.StaticSource(provider.token))
+    rec = recorder(client)
+    dev = dc.PacketDevice(Echoes())
+    client.start(dev)
+    with client, dev:
+        rec.wait_state(dc.State.UP)

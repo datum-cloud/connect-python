@@ -6,8 +6,9 @@ or privileges: the quickest check of a provider and a credential.
 It runs a client on a packet I/O device (PacketDevice), once per transport:
 HTTP/3, then HTTP/2, or only the one --transport names. Each time it waits
 for the tunnel, prints what the provider assigned, sends ICMPv6 echo
-requests in with PacketDevice.send and counts the replies that come out
-through its packet handler.
+requests in with PacketDevice.send and counts the Echo Replies (type 129,
+code 0) that come out through its packet handler. A packet that only
+reflects a request back, with the addresses swapped, is not a reply.
 
 The provider refuses a connector's new session with a 503 until it has
 released the previous one, so the second transport can take up to a minute
@@ -38,6 +39,8 @@ from common import EXIT_CONFIG, UsageError, add_flags, init_logging, settings
 log = logging.getLogger("probe")
 
 ICMPV6 = 58
+ECHO_REQUEST = 128
+ECHO_REPLY = 129
 
 
 def checksum(src: bytes, dst: bytes, body: bytes) -> int:
@@ -52,10 +55,51 @@ def checksum(src: bytes, dst: bytes, body: bytes) -> int:
 
 def echo_request(src: bytes, dst: bytes, ident: int, seq: int) -> bytes:
     """An IPv6 packet holding an ICMPv6 echo request."""
-    body = struct.pack("!BBHHH", 128, 0, 0, ident, seq) + b"datum-connect probe"
+    body = struct.pack("!BBHHH", ECHO_REQUEST, 0, 0, ident, seq) + b"datum-connect probe"
     body = body[:2] + struct.pack("!H", checksum(src, dst, body)) + body[4:]
     header = struct.pack("!IHBB", 6 << 28, len(body), ICMPV6, 64) + src + dst
     return header + body
+
+
+def echo_reply_seq(pkt: bytes, target: bytes, ident: int) -> int | None:
+    """The sequence number of ``pkt`` if it is an ICMPv6 Echo Reply from
+    ``target`` that carries ``ident``, or None."""
+    if len(pkt) < 48 or pkt[6] != ICMPV6 or pkt[8:24] != target:
+        return None
+    if pkt[40] != ECHO_REPLY or pkt[41] != 0:
+        return None
+    got_ident, seq = struct.unpack("!HH", pkt[44:48])
+    return seq if got_ident == ident else None
+
+
+class Replies:
+    """A packet handler that counts the echo requests, numbered from 0 up
+    to ``count``, that got an Echo Reply from ``target``."""
+
+    def __init__(self, target: bytes, ident: int, count: int) -> None:
+        self.target = target
+        self.ident = ident
+        self.count = count
+        self._seqs: set[int] = set()
+        self._cond = threading.Condition()
+
+    def __call__(self, pkt: bytes) -> None:
+        seq = echo_reply_seq(pkt, self.target, self.ident)
+        if seq is not None and seq < self.count:
+            with self._cond:
+                self._seqs.add(seq)
+                self._cond.notify_all()
+
+    def __len__(self) -> int:
+        with self._cond:
+            return len(self._seqs)
+
+    def wait(self, timeout: float) -> int:
+        """Waits up to ``timeout`` seconds for every request to get a reply,
+        and returns how many did."""
+        with self._cond:
+            self._cond.wait_for(lambda: len(self._seqs) == self.count, timeout=timeout)
+            return len(self._seqs)
 
 
 def main() -> int:
@@ -113,22 +157,12 @@ def probe(
     args: argparse.Namespace,
 ) -> int:
     """Runs one client on ``config``'s transport and returns how many echo
-    requests got a reply."""
+    requests got an Echo Reply."""
     dst = to.packed
     ident = os.getpid() & 0xFFFF
-    replies: set[int] = set()
-    replied = threading.Condition()
+    replies = Replies(dst, ident, args.count)
 
-    def on_packet(pkt: bytes) -> None:
-        # An ICMPv6 packet from the target that carries our identifier.
-        if len(pkt) >= 48 and pkt[6] == ICMPV6 and pkt[8:24] == dst:
-            got_ident, seq = struct.unpack("!HH", pkt[44:48])
-            if got_ident == ident and seq < args.count:
-                with replied:
-                    replies.add(seq)
-                    replied.notify_all()
-
-    with dc.PacketDevice(on_packet) as dev, dc.Client(config, credential) as client:
+    with dc.PacketDevice(replies) as dev, dc.Client(config, credential) as client:
         deadline = time.monotonic() + args.connect_within
         client.start(dev)
         # Wait for the tunnel. A down event carries why, and the client
@@ -151,10 +185,9 @@ def probe(
             dev.send(echo_request(net.address.packed, dst, ident, seq))
             time.sleep(args.interval)
         # Give the last replies a moment.
-        with replied:
-            replied.wait_for(lambda: len(replies) == args.count, timeout=2)
+        got = replies.wait(timeout=2)
         log.info("%s: %s", config.http.value, client.stats)
-        return len(replies)
+        return got
 
 
 if __name__ == "__main__":

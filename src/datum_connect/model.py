@@ -110,7 +110,8 @@ class Config:
         server_name: The TLS server name to verify, when it differs from the
             authority's host.
         root_cas_pem: PEM certificates that verify the provider, instead of
-            the system's trust store.
+            the system's trust store. ``None`` uses the system's trust store;
+            an empty value is an error.
         http: Which HTTP versions to use.
         h3_retry: Seconds a tunnel on HTTP/2 waits before trying to move back
             to HTTP/3. ``None`` or ``0`` never moves back.
@@ -133,7 +134,7 @@ class Config:
         cls, path: str | PathLike[str], /, authority: str, vpc: str, **kwargs: object
     ) -> Config:
         """A configuration that verifies the provider with the PEM file at
-        ``path``."""
+        ``path``. An empty file is an error when the client is created."""
         with open(path, "rb") as f:
             pem = f.read()
         return cls(authority=authority, vpc=vpc, root_cas_pem=pem, **kwargs)  # type: ignore[arg-type]
@@ -151,7 +152,11 @@ class Config:
                 _set_str(lib.datum_connect_config_set_endpoint, cfg, self.endpoint)
             if self.server_name:
                 _set_str(lib.datum_connect_config_set_server_name, cfg, self.server_name)
-            if self.root_cas_pem:
+            if self.root_cas_pem is not None:
+                if len(self.root_cas_pem) == 0:
+                    raise InvalidConfigError(
+                        "root_cas_pem is empty; omit it to use the system's trust store"
+                    )
                 _set_str(lib.datum_connect_config_set_root_ca_pem, cfg, self.root_cas_pem)
             mode = HttpMode(self.http)
             check(lib.datum_connect_config_set_http(cfg, _MODE_CODES[mode]))

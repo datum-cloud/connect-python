@@ -443,3 +443,72 @@ def test_custom_root_cas_verify_the_provider(
     client.start(dev)
     with client, dev:
         rec.wait_state(dc.State.UP)
+
+
+class CloseOnce(logging.Handler):
+    """Closes a client from the first library log record it gets on a
+    library thread, and keeps what that close raised."""
+
+    def __init__(self, client: dc.Client) -> None:
+        super().__init__()
+        self.client = client
+        self.raised: list[Exception] = []
+        self.done = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.done.is_set() or threading.current_thread() is threading.main_thread():
+            return
+        try:
+            self.client.close()
+        except Exception as e:
+            self.raised.append(e)
+        finally:
+            self.done.set()
+
+
+def close_from_a_log_callback(provider: Provider, recorder: Rec, name: str) -> list[Exception]:
+    """Brings a client up, then closes it from a log callback on a library
+    thread. Checks that the close was refused, the client is still open,
+    and closing it from this thread frees it. Returns what the refused
+    close raised."""
+    client, rec, dev, _ = connect(provider, recorder)
+    _, seen = rec.wait_state(dc.State.UP)
+    logger = logging.getLogger(f"datum_connect.test.{name}")
+    logger.propagate = False
+    logger.setLevel(dc.TRACE)
+    closer = CloseOnce(client)
+    logger.addHandler(closer)
+    dc.set_logger(logger, dc.TRACE)
+    try:
+        # A reconnect logs on library threads.
+        client.network_changed()
+        assert closer.done.wait(20), "no library log record arrived"
+    finally:
+        dc.disable_logging()
+        logger.removeHandler(closer)
+    assert len(closer.raised) == 1
+    # The refused close kept the client: it still answers, and closing it
+    # from an application thread frees it.
+    assert not client.closed
+    _ = client.state
+    client.close()
+    assert client.closed
+    with pytest.raises(dc.NotRunningError):
+        _ = client.state
+    dev.close()
+    return closer.raised
+
+
+def test_close_from_a_log_callback_is_refused(provider: Provider, recorder: Rec) -> None:
+    raised = close_from_a_log_callback(provider, recorder, "close_guard")
+    assert isinstance(raised[0], RuntimeError)
+    assert "library callback" in str(raised[0])
+
+
+def test_close_refused_by_the_library_keeps_the_client(
+    provider: Provider, recorder: Rec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without the binding's guard, the library refuses the free itself.
+    monkeypatch.setattr("datum_connect.client._forbid_in_callback", lambda _what: None)
+    raised = close_from_a_log_callback(provider, recorder, "close_native")
+    assert isinstance(raised[0], dc.InCallbackError)

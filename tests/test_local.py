@@ -243,6 +243,26 @@ def test_close_is_idempotent() -> None:
         _ = c.state
 
 
+def test_refused_free_keeps_the_handle_open() -> None:
+    statuses = [_ffi.DATUM_CONNECT_ERR_IN_CALLBACK, _ffi.DATUM_CONNECT_OK]
+    freed: list[int] = []
+
+    def free(ptr: int) -> int:
+        freed.append(ptr)
+        return statuses.pop(0)
+
+    h = _ffi.Handle(42, free, "client")
+    with pytest.raises(dc.InCallbackError):
+        h.close()
+    assert not h.closed
+    with h.use() as p:
+        assert p == 42
+    assert h.close()
+    assert h.closed
+    assert freed == [42, 42]
+    assert not h.close()
+
+
 def test_packet_device() -> None:
     with dc.PacketDevice(lambda p: None, queue=1) as d:
         assert d.name is None

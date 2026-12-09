@@ -404,7 +404,12 @@ class Client:
 
     def close(self) -> None:
         """Stops the client, waits for the run to end, and frees it. The
-        device stays open. Closing twice does nothing."""
+        device stays open. Closing twice does nothing.
+
+        It must not be called from a library callback: that raises
+        :class:`RuntimeError`. If the library refuses to free the client,
+        the error is raised and the client stays open, so a later close can
+        free it."""
         _forbid_in_callback("close")
         with self._lock:
             self._subscribers.clear()

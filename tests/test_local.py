@@ -311,6 +311,43 @@ def test_concurrent_closes_wait_for_the_free() -> None:
     assert returned == {"first": (True, [42]), "second": (False, [42])}
 
 
+def test_refused_close_keeps_event_subscribers(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = dc.Client(dc.Config(authority="a.example", vpc="ns/vpc"), dc.StaticSource("t"))
+    up = dc.Event(state=dc.State.UP)
+    monkeypatch.setattr(dc.Event, "_read", classmethod(lambda _cls, _h: up))
+    freed: list[bool] = []
+    seen: list[tuple[dc.Event, bool]] = []
+    real_free = c._h._free
+    statuses = [_ffi.DATUM_CONNECT_ERR_IN_CALLBACK]
+
+    def free(ptr: int) -> object:
+        # An event the library delivers while the client is being freed.
+        c._dispatch(None, 1)
+        if statuses:
+            return statuses.pop(0)
+        s = real_free(ptr)
+        freed.append(True)
+        return s
+
+    c._h._free = free
+    c.subscribe(lambda e: seen.append((e, bool(freed))))
+    with pytest.raises(dc.InCallbackError):
+        c.close()
+    assert not c.closed
+    assert seen == []
+    # The refused close kept the handler: it gets the next event.
+    c._dispatch(None, 1)
+    assert seen == [(up, False)]
+    c.close()
+    assert c.closed
+    assert freed == [True]
+    # A late event after the free reaches no handler.
+    c._dispatch(None, 1)
+    assert seen == [(up, False)]
+    c.close()
+    assert freed == [True]
+
+
 def test_packet_device() -> None:
     with dc.PacketDevice(lambda p: None, queue=1) as d:
         assert d.name is None

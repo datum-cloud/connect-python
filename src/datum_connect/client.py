@@ -77,6 +77,9 @@ class Client:
         self._device: Device | None = None
         self._lock = threading.Lock()
         self._subscribers: list[EventHandler] = []
+        # How many closes are in progress. Handlers don't run meanwhile, and
+        # keep their subscription until the library frees the client.
+        self._closing = 0
         # The last terminal event seen, by the callback or by a queue reader.
         self._terminal: Event | None = None
         # Events taken from the library's queue for wait(), still owed to
@@ -385,7 +388,7 @@ class Client:
             if e.state.terminal:
                 self._terminal = e
             with self._lock:
-                handlers = list(self._subscribers)
+                handlers = [] if self._closing else list(self._subscribers)
             for h in handlers:
                 try:
                     h(e)
@@ -409,13 +412,23 @@ class Client:
         It must not be called from a library callback: that raises
         :class:`RuntimeError`. If the library refuses to free the client,
         the error is raised and the client stays open, so a later close can
-        free it."""
+        free it, and the event handlers stay subscribed. They get no events
+        while a close is in progress."""
         _forbid_in_callback("close")
         with self._lock:
+            self._closing += 1
+        try:
+            # Stopping first ends the run, so calls in flight return soon.
+            if self._h.close(before_wait=_ffi.lib().datum_connect_client_stop):
+                _live.discard(self)
+        except BaseException:
+            with self._lock:
+                self._closing -= 1
+            raise
+        # The client is freed, so no more events come.
+        with self._lock:
+            self._closing -= 1
             self._subscribers.clear()
-        # Stopping first ends the run, so calls in flight return soon.
-        if self._h.close(before_wait=_ffi.lib().datum_connect_client_stop):
-            _live.discard(self)
         # Keep the device until the run is over: the library may still be
         # delivering its packets until then.
         self._device = None

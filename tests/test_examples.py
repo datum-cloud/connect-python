@@ -14,13 +14,19 @@ import importlib
 import ipaddress
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
+
+import datum_connect as dc
 
 from .conftest import Provider
 
@@ -315,3 +321,122 @@ def test_tunnel_exits_with_the_commands_status(provider: Provider, tmp_path: Pat
 def test_tunnel_command_not_found_exits_127(provider: Provider, tmp_path: Path) -> None:
     r = run_tunnel_in_netns(tmp_path, "no-such-command-datum-connect")
     assert r.returncode == 127, r.stdout + r.stderr
+
+
+# The tunnel's Command and run(), driven directly with a stand-in client, so
+# they run on every platform and with a short grace period.
+
+# Ignores SIGTERM, then creates the file named by its argument to say so.
+IGNORE_SIGTERM = textwrap.dedent(
+    """
+    import pathlib, signal, sys, time
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    pathlib.Path(sys.argv[1]).touch()
+    time.sleep(60)
+    """
+)
+GRACE = 0.2
+
+
+@pytest.fixture
+def tunnel(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    # run() installs handlers for SIGINT and SIGTERM; keep pytest's.
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    return importlib.import_module("tunnel")
+
+
+class FakeClient:
+    """Stands in for dc.Client: one forwarding event, then the run ends on
+    stop(), or by itself once ``ready`` exists when ``terminal`` is set,
+    and wait() raises ``terminal``."""
+
+    def __init__(self, terminal: dc.ConnectError | None = None, ready: Path | None = None):
+        self.stopped = threading.Event()
+        self.terminal = terminal
+        self.ready = ready
+
+    def start(self, _tun: object) -> None:
+        pass
+
+    def stop(self) -> None:
+        self.stopped.set()
+
+    def events(self) -> Iterator[SimpleNamespace]:
+        network = SimpleNamespace(apply=lambda _name: None, address="2001:db8:1::1/96", routes=[])
+        yield SimpleNamespace(state=SimpleNamespace(forwarding=True), network=network, path=None)
+        if self.terminal is None:
+            assert self.stopped.wait(30), "the command never stopped the client"
+        elif self.ready is not None:
+            wait_for(self.ready)
+
+    def wait(self) -> None:
+        if self.terminal is not None:
+            raise self.terminal
+
+
+def wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 30
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.01)
+
+
+def assert_reaped(pid: int) -> None:
+    # A zombie would still be a child of this process.
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+
+
+def test_command_that_exits_is_not_stopped(tunnel: ModuleType) -> None:
+    client = FakeClient()
+    child = tunnel.Command([sys.executable, "-c", "raise SystemExit(3)"], client)
+    assert client.stopped.wait(30)
+    assert child.stop(GRACE) is True
+    assert child.status == 3
+    assert_reaped(child._proc.pid)
+
+
+def test_command_ends_on_sigterm(tunnel: ModuleType) -> None:
+    child = tunnel.Command([sys.executable, "-c", "import time; time.sleep(60)"], FakeClient())
+    assert child.stop(GRACE) is False
+    assert child.status == 128 + signal.SIGTERM
+    assert_reaped(child._proc.pid)
+
+
+def test_command_ignoring_sigterm_is_killed(tunnel: ModuleType, tmp_path: Path) -> None:
+    ready = tmp_path / "ready"
+    child = tunnel.Command([sys.executable, "-c", IGNORE_SIGTERM, str(ready)], FakeClient())
+    wait_for(ready)
+    start = time.monotonic()
+    assert child.stop(GRACE) is False
+    assert time.monotonic() - start < 30
+    assert child.status == 128 + signal.SIGKILL
+    assert_reaped(child._proc.pid)
+
+
+def test_run_exits_with_the_commands_status(tunnel: ModuleType) -> None:
+    tun = SimpleNamespace(name="masque0")
+    command = [sys.executable, "-c", "raise SystemExit(7)"]
+    assert tunnel.run(FakeClient(), tun, command, grace=GRACE) == 7
+
+
+def test_run_keeps_the_tunnels_status_when_the_command_is_killed(
+    tunnel: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    children = []
+
+    class Recorded(tunnel.Command):
+        def __init__(self, *args: object) -> None:
+            super().__init__(*args)
+            children.append(self)
+
+    monkeypatch.setattr(tunnel, "Command", Recorded)
+    ready = tmp_path / "ready"
+    client = FakeClient(terminal=dc.RevokedError("revoked"), ready=ready)
+    tun = SimpleNamespace(name="masque0")
+    command = [sys.executable, "-c", IGNORE_SIGTERM, str(ready)]
+    assert tunnel.run(client, tun, command, grace=GRACE) == tunnel.EXIT_REVOKED
+    [child] = children
+    assert child.status == 128 + signal.SIGKILL
+    assert_reaped(child._proc.pid)

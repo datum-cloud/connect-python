@@ -13,7 +13,10 @@ from __future__ import annotations
 import asyncio
 import gc
 import ipaddress
+import json
 import logging
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -645,3 +648,106 @@ def test_logger_replaced_while_library_threads_log(provider: Provider, recorder:
         dc.disable_logging()
         client.close()
         dev.close()
+
+
+# Run by test_logger_reconfigured_from_a_handler_and_a_thread_at_once in a
+# child process, so that a deadlock is killed at a timeout instead of
+# hanging the suite.
+_RECONFIGURE_RACE = """
+import json, logging, os, sys, threading
+import datum_connect as dc
+
+p, action = json.loads(sys.argv[1]), sys.argv[2]
+cfg = dc.Config(
+    authority=p["authority"], vpc=p["vpc"], endpoint=p["endpoint"],
+    root_cas_pem=p["ca_pem"], backoff=dc.Backoff(0.05, 0.4),
+)
+client = dc.Client(cfg, dc.StaticSource(p["token"]))
+up = threading.Event()
+client.subscribe(lambda e: up.set() if e.state == dc.State.UP else None)
+dev = dc.PacketDevice(lambda _p: None)
+client.start(dev)
+assert up.wait(20), "client never came up"
+
+entered, started = threading.Event(), threading.Event()
+handler_done, app_done = threading.Event(), threading.Event()
+taken = threading.Lock()
+app_ident = []
+
+def quiet(name):
+    logger = logging.getLogger(name)
+    logger.propagate = False
+    logger.setLevel(dc.TRACE)
+    return logger
+
+second, third = quiet("race.second"), quiet("race.third")
+
+class Reconfigure(logging.Handler):
+    # On the first record from a library thread, waits for the application
+    # thread to be inside its own call, then reconfigures logging.
+    def emit(self, record):
+        me = threading.get_ident()
+        if me == threading.main_thread().ident or me in app_ident:
+            return
+        if not taken.acquire(blocking=False):
+            return
+        entered.set()
+        started.wait(10)
+        # Gives the application thread time to reach the library's wait
+        # for this very callback.
+        threading.Event().wait(0.3)
+        if action == "disable":
+            dc.disable_logging()
+        else:
+            dc.set_logger(third, dc.TRACE)
+        handler_done.set()
+
+first = quiet("race.first")
+first.addHandler(Reconfigure())
+
+def app():
+    app_ident.append(threading.get_ident())
+    entered.wait(20)
+    started.set()
+    dc.set_logger(second, dc.TRACE)
+    app_done.set()
+
+t = threading.Thread(target=app, daemon=True)
+t.start()
+dc.set_logger(first, dc.TRACE)
+client.network_changed()
+assert entered.wait(20), "no library log record arrived"
+if not (app_done.wait(15) and handler_done.wait(15)):
+    print("deadlock", flush=True)
+    os._exit(3)
+dc.disable_logging()
+client.close()
+dev.close()
+print("ok", flush=True)
+"""
+
+
+@pytest.mark.parametrize("action", ["set", "disable"])
+def test_logger_reconfigured_from_a_handler_and_a_thread_at_once(
+    provider: Provider, action: str
+) -> None:
+    """An application thread replaces the logger while a log handler on a
+    library thread replaces or stops it. Both calls must return."""
+    details = {
+        "authority": provider.authority,
+        "vpc": provider.vpc,
+        "endpoint": f"127.0.0.1:{provider.port}",
+        "ca_pem": provider.ca_pem,
+        "token": provider.token,
+    }
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _RECONFIGURE_RACE, json.dumps(details), action],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except subprocess.TimeoutExpired as e:
+        pytest.fail(f"the child process hung: {e.stdout!r} {e.stderr!r}")
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert done.stdout.strip() == "ok"

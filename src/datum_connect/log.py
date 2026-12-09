@@ -67,12 +67,18 @@ def set_logger(logger: logging.Logger | None = None, level: int = logging.INFO) 
         message: C._Pointer[C.c_char],
         mlen: int,
     ) -> None:
+        # A record can come from inside another callback, on the thread
+        # that runs it: keep that callback's guard when this one returns.
+        outer = getattr(_ffi.in_callback, "active", False)
+        _ffi.in_callback.active = True
         try:
             name = C.string_at(target, tlen).decode("utf-8", "replace").replace("::", ".")
             text = C.string_at(message, mlen).decode("utf-8", "replace")
             base.getChild(name).log(_TO_PY.get(lvl, logging.DEBUG), "%s", text)
         except Exception:  # pragma: no cover - nothing may unwind into C
             pass
+        finally:
+            _ffi.in_callback.active = outer
 
     fn = _ffi.LOG_FN(forward)
     with _lock:

@@ -296,17 +296,37 @@ class Handle:
     def close(self, before_wait: Callable[[int], object] | None = None) -> bool:
         """Frees the handle once unused. Returns False if it was closed
         already. ``before_wait`` runs on the pointer first, such as to stop a
-        client so its waiters return."""
+        client so its waiters return.
+
+        If the free function returns a status other than
+        ``DATUM_CONNECT_OK``, the library kept the object: the handle stays
+        open, so a later close can free it, and the error is raised.
+        """
         with self._cond:
             ptr, self._ptr = self._ptr, None
         if ptr is None:
             return False
-        if before_wait is not None:
-            before_wait(ptr)
-        with self._cond:
-            self._cond.wait_for(lambda: self._users == 0)
-        self._free(ptr)
+        try:
+            if before_wait is not None:
+                before_wait(ptr)
+            with self._cond:
+                self._cond.wait_for(lambda: self._users == 0)
+            s = self._free(ptr)
+        except BaseException:
+            self._reopen(ptr)
+            raise
+        if isinstance(s, int) and s != DATUM_CONNECT_OK:
+            message = last_error_message()
+            self._reopen(ptr)
+            from .errors import error_for
+
+            raise error_for(s, message)
         return True
+
+    def _reopen(self, ptr: int) -> None:
+        with self._cond:
+            self._ptr = ptr
+            self._cond.notify_all()
 
 
 #: Set while this thread runs a callback from the library. Calls that wait

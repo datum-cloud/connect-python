@@ -11,6 +11,7 @@ refer to the Datum Connect SDK contract.
 from __future__ import annotations
 
 import asyncio
+import gc
 import ipaddress
 import logging
 import threading
@@ -21,6 +22,7 @@ from pathlib import Path
 import pytest
 
 import datum_connect as dc
+from datum_connect import log as dc_log
 
 from .conftest import Echoes, Provider, Recorder, udp6
 
@@ -572,3 +574,74 @@ def test_concurrent_closes_wait_for_teardown(
     assert len(frees) == 1
     assert client.closed
     dev.close()
+
+
+def test_logger_replaced_while_library_threads_log(provider: Provider, recorder: Rec) -> None:
+    """Replaces and stops the logger, freeing each old callback, while the
+    library logs on its own threads. Freeing a callback the library could
+    still call would crash the process."""
+    records: list[str] = []
+    taken = threading.Lock()
+    swapped = threading.Event()
+
+    class Count(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.name)
+
+    class SwapOnce(logging.Handler):
+        """Replaces the logger from inside a library-thread log callback."""
+
+        def emit(self, record: logging.LogRecord) -> None:
+            if threading.current_thread() is threading.main_thread():
+                return
+            if not taken.acquire(blocking=False):
+                return
+            try:
+                dc.set_logger(logger, dc.TRACE)
+            finally:
+                swapped.set()
+
+    logger = logging.getLogger("datum_connect.test.swap")
+    logger.propagate = False
+    logger.setLevel(dc.TRACE)
+    logger.addHandler(Count())
+    first = logging.getLogger("datum_connect.test.swap_first")
+    first.propagate = False
+    first.setLevel(dc.TRACE)
+    first.addHandler(SwapOnce())
+    retired = len(dc_log._retired)
+    client, rec, dev, _ = connect(provider, recorder)
+    try:
+        rec.wait_state(dc.State.UP)
+        # A callback replaced from inside a log callback is kept: the
+        # library doesn't wait for its other calls in progress.
+        dc.set_logger(first, dc.TRACE)
+        client.network_changed()
+        assert swapped.wait(20), "no library log record arrived"
+        assert len(dc_log._retired) == retired + 1
+        stop = threading.Event()
+
+        def churn() -> None:
+            while not stop.is_set():
+                client.network_changed()
+                time.sleep(0.01)
+
+        t = threading.Thread(target=churn)
+        t.start()
+        try:
+            for i in range(200):
+                if i % 10 == 9:
+                    dc.disable_logging()
+                else:
+                    dc.set_logger(logger, dc.TRACE)
+                gc.collect()
+        finally:
+            stop.set()
+            t.join(10)
+        assert records, "no library log record arrived"
+        # Replacements outside a log callback keep nothing more.
+        assert len(dc_log._retired) == retired + 1
+    finally:
+        dc.disable_logging()
+        client.close()
+        dev.close()

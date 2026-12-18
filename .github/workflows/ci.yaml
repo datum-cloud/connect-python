@@ -17,7 +17,7 @@ env:
   # renovate: datasource=github-releases depName=go-task/task
   TASK_VERSION: '3.55.0'
   # renovate: datasource=github-releases depName=astral-sh/uv
-  UV_VERSION: '0.13.15'
+  UV_VERSION: '0.13.16'
   CARGO_TERM_COLOR: always
   # The connect-rust commit whose C library and test provider the tests run
   # against. Move it when the binding follows a change to the C API.

@@ -125,7 +125,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Task]
 | `task example:probe`  | The probe example, with settings from `.env`                                                        |
 | `task example:tunnel` | The tunnel example as root, with settings from `.env`; a command after `--` runs through the tunnel |
 
-Run `task test:matrix -- -e py311` to select one tox environment. Use `uv python install 3.10 3.11 3.12 3.13 3.14` to install the matrix interpreters if you need them locally. Run `uv lock` after changing dependency requirements and commit the updated lockfile.
+`task test:matrix` and `task ci` need a development environment on Python 3.11 or later, because tox does; the py310 environment still runs from there. Run `task test:matrix -- -e py311` to select one tox environment. Use `uv python install 3.10 3.11 3.12 3.13 3.14` to install the matrix interpreters if you need them locally. Run `uv lock` after changing dependency requirements and commit the updated lockfile.
 
 Set both `DATUM_CONNECT_LIBRARY` and `DATUM_CONNECT_TESTPROVIDER` to run either test task with prebuilt files from the tested Rust revision. Both tasks require a test provider. CI on Linux also requires a working TUN in an unprivileged user and network namespace. For a direct `pytest` run, set `DATUM_CONNECT_REQUIRE_TESTPROVIDER=1` and `DATUM_CONNECT_REQUIRE_TUN=1` to require those fixtures.
 

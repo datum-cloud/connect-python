@@ -29,7 +29,12 @@ dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "build>=1.2"]
 Repository = "https://github.com/datum-cloud/connect-python"
 
 [dependency-groups]
-dev = ["tox>=4.24", "tox-uv-bare>=1.28.1"]
+# tox runs on Python 3.11 or later and still tests the py310 environment.
+# Patched filelock releases, which tox needs, require Python 3.11.
+dev = [
+    "tox>=4.24; python_version >= '3.11'",
+    "tox-uv-bare>=1.28.1; python_version >= '3.11'",
+]
 dist = [
     "auditwheel; sys_platform == 'linux'",
     "patchelf; sys_platform == 'linux'",

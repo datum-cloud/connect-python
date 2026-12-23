@@ -76,12 +76,19 @@ jobs:
         with:
           workspaces: connect-rust
 
+      # The development environment, and so tox, runs on Python 3.14. tox
+      # tests the matrix Python in its own environment.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: ${{ matrix.python }}
+          python-version: '3.14'
           working-directory: connect-python
           cache-dependency-glob: uv.lock
+
+      - name: Install the matrix Python
+        env:
+          MATRIX_PYTHON: ${{ matrix.python }}
+        run: uv python install "$MATRIX_PYTHON"
 
       - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
         with:
@@ -104,7 +111,9 @@ jobs:
       - name: Run checks
         working-directory: connect-python
         shell: bash
-        run: task ci -- -e "py${UV_PYTHON//./}"
+        env:
+          MATRIX_PYTHON: ${{ matrix.python }}
+        run: task ci -- -e "py${MATRIX_PYTHON//./}"
 
   wheel:
     name: Build and validate distributions
